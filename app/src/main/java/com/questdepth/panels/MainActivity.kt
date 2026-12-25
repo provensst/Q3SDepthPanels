@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.os.SystemClock
@@ -15,7 +17,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -43,12 +44,45 @@ class MainActivity : AppCompatActivity() {
         var downTime: Long = 0L
     )
 
+    private data class SettingsButton(
+        val id: Int,
+        val label: String,
+        val rect: RectF
+    )
+
     private lateinit var hiddenContainer: FrameLayout
     private val panels = ConcurrentHashMap<Int, WebPanel>()
+
+    // Dedicated crisp VR Settings Panel rendered via Canvas -> SurfaceTexture
+    private var settingsTex: SurfaceTexture? = null
+    private var settingsSurface: Surface? = null
+    private val settingsW = 960
+    private val settingsH = 540
+    private var statusPerm = "WAIT"
+    private var statusDepth = "INIT"
+    private var statusFrames = "NO"
+    private var currentMode = 2 // 0=Off, 1=Hard, 2=Soft, 3=Debug
+    private var currentBias = 0.02f
+
+    private val settingsButtons = listOf(
+        // Row 1: Occlusion mode
+        SettingsButton(1, "SOFT",  RectF(40f, 180f, 250f, 265f)),
+        SettingsButton(2, "HARD",  RectF(270f, 180f, 480f, 265f)),
+        SettingsButton(3, "OFF",   RectF(500f, 180f, 700f, 265f)),
+        SettingsButton(4, "DEBUG", RectF(720f, 180f, 920f, 265f)),
+        // Row 2: Depth bias
+        SettingsButton(5, "- BIAS", RectF(40f, 300f, 310f, 380f)),
+        SettingsButton(6, "+ BIAS", RectF(650f, 300f, 920f, 380f)),
+        // Row 3: Quick actions
+        SettingsButton(7, "+ YouTube", RectF(40f, 415f, 320f, 495f)),
+        SettingsButton(8, "+ Google",  RectF(340f, 415f, 620f, 495f)),
+        SettingsButton(9, "Разрешение", RectF(640f, 415f, 920f, 495f))
+    )
 
     private external fun nativeInit()
     private external fun nativeOnScenePermissionResult(granted: Boolean)
     private external fun nativeDestroy()
+    private external fun nativeSettingsAction(actionId: Int)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -64,8 +98,10 @@ class MainActivity : AppCompatActivity() {
         val granted = ContextCompat.checkSelfPermission(this, PERMISSION_USE_SCENE) ==
             PackageManager.PERMISSION_GRANTED
         if (granted) {
+            statusPerm = "OK"
             nativeOnScenePermissionResult(true)
         } else {
+            statusPerm = "ASKING"
             ActivityCompat.requestPermissions(
                 this,
                 arrayOf(PERMISSION_USE_SCENE),
@@ -83,9 +119,130 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == REQ_SCENE_PERMISSION) {
             val granted = grantResults.isNotEmpty() &&
                 grantResults[0] == PackageManager.PERMISSION_GRANTED
+            statusPerm = if (granted) "OK" else "DENIED"
             nativeOnScenePermissionResult(granted)
-            if (!granted) {
-                showToast("Spatial Data permission denied — Depth occlusion disabled")
+        }
+    }
+
+    @Suppress("unused")
+    fun createSettingsPanel(textureId: Int) {
+        settingsTex = SurfaceTexture(textureId).apply {
+            setDefaultBufferSize(settingsW, settingsH)
+        }
+        settingsSurface = Surface(settingsTex)
+        drawSettingsCanvas()
+    }
+
+    @Suppress("unused")
+    fun updateSettingsState(mode: Int, bias: Float, depthStatus: String, framesOk: Boolean) {
+        currentMode = mode
+        currentBias = bias
+        statusDepth = depthStatus
+        statusFrames = if (framesOk) "OK" else "NONE"
+        drawSettingsCanvas()
+    }
+
+    @Suppress("unused")
+    fun updateSettingsTexture() {
+        try {
+            settingsTex?.updateTexImage()
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("unused")
+    fun handleSettingsClick(nx: Float, ny: Float) {
+        val px = nx * settingsW
+        val py = ny * settingsH
+        for (btn in settingsButtons) {
+            if (btn.rect.contains(px, py)) {
+                if (btn.id == 9) {
+                    runOnUiThread { checkAndRequestScenePermission() }
+                } else {
+                    nativeSettingsAction(btn.id)
+                }
+                break
+            }
+        }
+    }
+
+    private fun drawSettingsCanvas() {
+        val s = settingsSurface ?: return
+        val canvas = try {
+            s.lockCanvas(null)
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        try {
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            bgPaint.color = Color.parseColor("#111622")
+            canvas.drawRoundRect(0f, 0f, settingsW.toFloat(), settingsH.toFloat(), 28f, 28f, bgPaint)
+
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 5f
+                color = Color.parseColor("#3B82F6")
+            }
+            canvas.drawRoundRect(3f, 3f, settingsW - 3f, settingsH - 3f, 28f, 28f, borderPaint)
+
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = 40f
+                isFakeBoldText = true
+            }
+            canvas.drawText("Quest Depth Panels — Настройки", 40f, 64f, titlePaint)
+
+            val infoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 28f
+                color = if (statusFrames == "OK") Color.parseColor("#4ADE80")
+                        else Color.parseColor("#F87171")
+            }
+            canvas.drawText(
+                "USE_SCENE: $statusPerm   |   Depth API: $statusDepth   |   Кадры глубины: $statusFrames",
+                40f, 118f, infoPaint
+            )
+
+            val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#94A3B8")
+                textSize = 24f
+            }
+            canvas.drawText("Режим окклюзии руками:", 40f, 162f, labelPaint)
+
+            val btnPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            val btnText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = 30f
+                textAlign = Paint.Align.CENTER
+                isFakeBoldText = true
+            }
+
+            for (btn in settingsButtons) {
+                val active = (btn.id == 1 && currentMode == 2) ||
+                             (btn.id == 2 && currentMode == 1) ||
+                             (btn.id == 3 && currentMode == 0) ||
+                             (btn.id == 4 && currentMode == 3)
+                btnPaint.color = when {
+                    active -> Color.parseColor("#2563EB")
+                    btn.id == 9 -> Color.parseColor("#7C3AED")
+                    else -> Color.parseColor("#1E293B")
+                }
+                canvas.drawRoundRect(btn.rect, 16f, 16f, btnPaint)
+                val cy = btn.rect.centerY() - (btnText.descent() + btnText.ascent()) / 2f
+                canvas.drawText(btn.label, btn.rect.centerX(), cy, btnText)
+            }
+
+            val biasText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = 34f
+                textAlign = Paint.Align.CENTER
+                isFakeBoldText = true
+            }
+            canvas.drawText(String.format("Bias: %.2f", currentBias), settingsW / 2f, 352f, biasText)
+        } finally {
+            try {
+                s.unlockCanvasAndPost(canvas)
+            } catch (_: Exception) {
             }
         }
     }
@@ -177,9 +334,7 @@ class MainActivity : AppCompatActivity() {
 
     @Suppress("unused")
     fun showToast(message: String) {
-        runOnUiThread {
-            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-        }
+        // Status is rendered directly in VR on the Settings Panel
     }
 
     override fun onDestroy() {
@@ -190,6 +345,8 @@ class MainActivity : AppCompatActivity() {
             panel.surfaceTexture.release()
         }
         panels.clear()
+        settingsSurface?.release()
+        settingsTex?.release()
         super.onDestroy()
     }
 }

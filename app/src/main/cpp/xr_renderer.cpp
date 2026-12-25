@@ -8,7 +8,6 @@
 
 namespace {
 
-// Common vertex shader passing world position for Depth API reprojection
 const char* kPanelVS = R"(#version 320 es
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUv;
@@ -27,7 +26,6 @@ void main() {
 }
 )";
 
-// Panel fragment shader with Android WebView external OES texture + XR_META_environment_depth occlusion
 const char* kPanelFS = R"(#version 320 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
@@ -44,12 +42,18 @@ uniform sampler2DArray uDepthTex;
 uniform mat4 uDepthReproj;
 uniform int uDepthEye;
 uniform int uDepthEnabled;
-uniform int uOccMode; // 0 = Off, 1 = Hard, 2 = Soft
+uniform int uOccMode; // 0 = Off, 1 = Hard, 2 = Soft, 3 = DebugView
 uniform float uDepthBias;
 
 out vec4 fragColor;
 
-float computeOcclusionVisibility(vec3 worldPos) {
+float sampleEnvDepth(vec2 uv) {
+    return texture(uDepthTex, vec3(clamp(uv, 0.0, 1.0), float(uDepthEye))).r;
+}
+
+float computeOcclusionVisibility(vec3 worldPos, out float outVirtualDepth, out float outEnvDepth) {
+    outVirtualDepth = 0.0;
+    outEnvDepth = 1.0;
     if (uDepthEnabled == 0 || uOccMode == 0) {
         return 1.0;
     }
@@ -64,62 +68,74 @@ float computeOcclusionVisibility(vec3 worldPos) {
     }
 
     float virtualDepth = ndc.z * 0.5 + 0.5;
-    float envDepth = texture(uDepthTex, vec3(uv, float(uDepthEye))).r;
+    float envDepth = sampleEnvDepth(uv);
+    outVirtualDepth = virtualDepth;
+    outEnvDepth = envDepth;
 
-    // Positive diff => real-world surface is closer than virtual panel fragment
+    // Positive diff => real-world surface (hand, cup, wall) is CLOSER than panel fragment
     float diff = virtualDepth - envDepth;
 
     if (uOccMode == 1) {
-        // Hard occlusion
-        return (diff > uDepthBias * 0.01) ? 0.0 : 1.0;
+        return (diff > uDepthBias * 0.005) ? 0.0 : 1.0;
     }
 
-    // Soft occlusion with smooth edge band and small bias to prevent flicker
-    float bias = uDepthBias * 0.006;
-    float softness = 0.008;
-    float vis = 1.0 - smoothstep(bias, bias + softness, diff);
-
-    // Light 3x3 smoothing for cleaner hand edges on Quest 3S depth map
-    vec2 texel = vec2(1.0) / vec2(textureSize(uDepthTex, 0).xy);
-    float neighborSum = vis * 2.0;
-    float wSum = 2.0;
-    vec2 offsets[4] = vec2[4](
-        vec2(texel.x, 0.0),
-        vec2(-texel.x, 0.0),
-        vec2(0.0, texel.y),
-        vec2(0.0, -texel.y)
-    );
-    for (int i = 0; i < 4; ++i) {
-        float nEnv = texture(uDepthTex, vec3(clamp(uv + offsets[i], 0.0, 1.0), float(uDepthEye))).r;
-        float nDiff = virtualDepth - nEnv;
-        neighborSum += (1.0 - smoothstep(bias, bias + softness, nDiff));
-        wSum += 1.0;
+    if (uOccMode == 2) {
+        float bias = uDepthBias * 0.004;
+        float softness = 0.006;
+        float vis = 1.0 - smoothstep(bias, bias + softness, diff);
+        vec2 texel = vec2(1.0) / vec2(max(textureSize(uDepthTex, 0).xy, ivec2(1)));
+        float sum = vis * 2.0;
+        float w = 2.0;
+        vec2 offsets[4] = vec2[4](
+            vec2(texel.x, 0.0), vec2(-texel.x, 0.0),
+            vec2(0.0, texel.y), vec2(0.0, -texel.y)
+        );
+        for (int i = 0; i < 4; ++i) {
+            float nDiff = virtualDepth - sampleEnvDepth(uv + offsets[i]);
+            sum += (1.0 - smoothstep(bias, bias + softness, nDiff));
+            w += 1.0;
+        }
+        return sum / w;
     }
-    return neighborSum / wSum;
+
+    return 1.0;
 }
 
 void main() {
-    float vis = computeOcclusionVisibility(vWorldPos);
+    float vDepth = 0.0;
+    float eDepth = 1.0;
+    float vis = computeOcclusionVisibility(vWorldPos, vDepth, eDepth);
+
+    if (uOccMode == 3 && uIsBar == 0) {
+        // Debug visualization: shows raw Quest 3S depth difference (red = occluded/closer hand, green = clear)
+        if (uDepthEnabled == 0) {
+            fragColor = vec4(0.8, 0.1, 0.1, 0.85);
+            return;
+        }
+        float diff = vDepth - eDepth;
+        vec3 dbg = (diff > uDepthBias * 0.004)
+            ? vec3(1.0, 0.18, 0.18)
+            : vec3(0.15, clamp(eDepth * 1.1, 0.2, 1.0), 0.25);
+        fragColor = vec4(dbg * 0.9, 0.9);
+        return;
+    }
+
     if (vis <= 0.01) {
         discard;
     }
 
     vec4 col;
     if (uIsBar == 1) {
-        // Sleek translucent top grab bar for moving/resizing the panel
         vec3 base = (uHovered == 1) ? vec3(0.24, 0.56, 0.98) : vec3(0.14, 0.16, 0.22);
-        // Subtle pill handle in center
         vec2 p = vUv - vec2(0.5, 0.5);
         float pill = (abs(p.x) < 0.16 && abs(p.y) < 0.14) ? 1.0 : 0.0;
         base = mix(base, vec3(0.92, 0.95, 1.0), pill * 0.75);
         col = vec4(base, 0.92);
     } else {
-        // WebView SurfaceTexture sampling (flip V for Android SurfaceTexture origin)
         vec2 texUv = vec2(vUv.x, 1.0 - vUv.y);
         col = texture(uTex, texUv);
         col.a = 1.0;
 
-        // Subtle border highlight when hovered by controller ray
         float border = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
         if (border < 0.008) {
             vec3 frameCol = (uHovered == 1) ? vec3(0.28, 0.64, 1.0) : vec3(0.28, 0.32, 0.42);
@@ -128,7 +144,7 @@ void main() {
     }
 
     col.a *= vis;
-    col.rgb *= vis; // Premultiplied alpha for clean OpenXR passthrough compositing
+    col.rgb *= vis;
     fragColor = col;
 }
 )";
@@ -166,7 +182,7 @@ out vec4 fragColor;
 
 void main() {
     float vis = 1.0;
-    if (uDepthEnabled == 1 && uOccMode != 0) {
+    if (uDepthEnabled == 1 && (uOccMode == 1 || uOccMode == 2)) {
         vec4 depthClip = uDepthReproj * vec4(vWorldPos, 1.0);
         if (depthClip.w > 0.0001) {
             vec3 ndc = depthClip.xyz / depthClip.w;
@@ -175,10 +191,10 @@ void main() {
                 float virtualDepth = ndc.z * 0.5 + 0.5;
                 float envDepth = texture(uDepthTex, vec3(uv, float(uDepthEye))).r;
                 float diff = virtualDepth - envDepth;
-                float bias = uDepthBias * 0.006;
+                float bias = uDepthBias * 0.004;
                 vis = (uOccMode == 1)
                     ? ((diff > bias) ? 0.0 : 1.0)
-                    : (1.0 - smoothstep(bias, bias + 0.008, diff));
+                    : (1.0 - smoothstep(bias, bias + 0.006, diff));
             }
         }
     }
@@ -265,7 +281,6 @@ bool XrRenderer::Init() {
     uSolidOccMode_ = glGetUniformLocation(solidProgram_, "uOccMode");
     uSolidDepthBias_ = glGetUniformLocation(solidProgram_, "uDepthBias");
 
-    // Unit quad centered at origin (X: -0.5..0.5, Y: -0.5..0.5, Z: 0)
     const float quadVerts[] = {
         -0.5f, -0.5f, 0.0f,  0.0f, 0.0f,
          0.5f, -0.5f, 0.0f,  1.0f, 0.0f,

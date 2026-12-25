@@ -7,7 +7,8 @@
 enum class OcclusionMode : int {
     Off = 0,
     Hard = 1,
-    Soft = 2
+    Soft = 2,
+    DebugView = 3
 };
 
 struct DepthRenderParams {
@@ -15,7 +16,7 @@ struct DepthRenderParams {
     GLuint textureArrayId = 0;
     int eyeIndex = 0;
     OcclusionMode mode = OcclusionMode::Soft;
-    float depthBias = 0.03f;
+    float depthBias = 0.02f;
     Mat4 reprojectionMatrix = Mat4::Identity();
 };
 

@@ -1,7 +1,5 @@
 #include <jni.h>
 #include <android/log.h>
-#include <android/native_window.h>
-#include <android/native_window_jni.h>
 #include <EGL/egl.h>
 #include <GLES3/gl32.h>
 
@@ -10,7 +8,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -26,7 +26,9 @@
 
 namespace {
 
-constexpr int kMaxPanels = 4;
+constexpr int kMaxWebPanels = 4;
+constexpr int kSettingsPanelIdx = 4;
+constexpr int kTotalPanels = 5;
 constexpr int kDefaultPanelWidthPx = 1280;
 constexpr int kDefaultPanelHeightPx = 720;
 constexpr float kGrabBarHeight = 0.065f;
@@ -34,11 +36,12 @@ constexpr float kGrabBarHeight = 0.065f;
 struct FloatingPanel {
     int id = -1;
     bool active = false;
+    bool isSettings = false;
     GLuint externalTexId = 0;
     Vec3 position{0.0f, 1.35f, -1.4f};
     XrQuaternionf orientation{0.0f, 0.0f, 0.0f, 1.0f};
     float width = 1.05f;
-    float height = 0.59f; // 16:9
+    float height = 0.59f;
     bool hoveredContent = false;
     bool hoveredBar = false;
 };
@@ -73,21 +76,21 @@ public:
     jmethodID midCreatePanel = nullptr;
     jmethodID midUpdatePanelTex = nullptr;
     jmethodID midSendTouch = nullptr;
-    jmethodID midShowToast = nullptr;
+    jmethodID midCreateSettings = nullptr;
+    jmethodID midUpdateSettingsTex = nullptr;
+    jmethodID midUpdateSettingsState = nullptr;
+    jmethodID midSettingsClick = nullptr;
 
     std::atomic<bool> running{false};
     std::atomic<bool> scenePermissionGranted{false};
-    std::atomic<bool> depthStartPending{false};
-    std::atomic<int> spawnRequestCount{0};
+    std::atomic<int> pendingSettingsAction{0};
     std::thread renderThread;
 
-    // EGL
     EGLDisplay eglDisplay = EGL_NO_DISPLAY;
     EGLConfig eglConfig = nullptr;
     EGLContext eglContext = EGL_NO_CONTEXT;
     EGLSurface eglDummySurface = EGL_NO_SURFACE;
 
-    // OpenXR core
     XrInstance instance = XR_NULL_HANDLE;
     XrSystemId systemId = XR_NULL_SYSTEM_ID;
     XrSession session = XR_NULL_HANDLE;
@@ -96,29 +99,26 @@ public:
     XrSpace headSpace = XR_NULL_HANDLE;
     XrSpace aimSpaces[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
 
-    // Swapchain (per-eye color + depth FBO)
     std::vector<XrViewConfigurationView> viewConfigs;
     std::vector<XrSwapchain> colorSwapchains;
     std::vector<std::vector<XrSwapchainImageOpenGLESKHR>> colorImages;
     std::vector<GLuint> depthRbos;
     GLuint fbo = 0;
 
-    // Passthrough (XR_FB_passthrough)
     bool passthroughSupported = false;
     XrPassthroughFB passthrough = XR_NULL_HANDLE;
     XrPassthroughLayerFB passthroughLayer = XR_NULL_HANDLE;
     PFN_xrCreatePassthroughFB pfnCreatePassthroughFB = nullptr;
     PFN_xrDestroyPassthroughFB pfnDestroyPassthroughFB = nullptr;
-    PFN_xrPassthroughStartFB pfnPassthroughStartFB = nullptr;
-    PFN_xrPassthroughPauseFB pfnPassthroughPauseFB = nullptr;
     PFN_xrCreatePassthroughLayerFB pfnCreatePassthroughLayerFB = nullptr;
     PFN_xrDestroyPassthroughLayerFB pfnDestroyPassthroughLayerFB = nullptr;
-    PFN_xrPassthroughLayerResumeFB pfnPassthroughLayerResumeFB = nullptr;
-    PFN_xrPassthroughLayerPauseFB pfnPassthroughLayerPauseFB = nullptr;
 
-    // Environment Depth (XR_META_environment_depth)
     bool depthApiSupported = false;
     bool depthActive = false;
+    bool lastFrameHadDepth = false;
+    std::string depthStatusText = "WAIT_PERM";
+    int depthRetryCounter = 0;
+    int statusRefreshCounter = 0;
     XrEnvironmentDepthProviderMETA depthProvider = XR_NULL_HANDLE;
     XrEnvironmentDepthSwapchainMETA depthSwapchain = XR_NULL_HANDLE;
     std::vector<XrSwapchainImageOpenGLESKHR> depthImages;
@@ -132,7 +132,6 @@ public:
     PFN_xrAcquireEnvironmentDepthImageMETA pfnAcquireDepthImage = nullptr;
     PFN_xrSetEnvironmentDepthHandRemovalMETA pfnSetHandRemoval = nullptr;
 
-    // OpenXR Actions (Controllers ONLY)
     XrActionSet actionSet = XR_NULL_HANDLE;
     XrAction aimPoseAction = XR_NULL_HANDLE;
     XrAction triggerAction = XR_NULL_HANDLE;
@@ -140,22 +139,21 @@ public:
     XrAction thumbstickAction = XR_NULL_HANDLE;
     XrAction buttonAAction = XR_NULL_HANDLE;
     XrAction buttonBAction = XR_NULL_HANDLE;
+    XrAction buttonXAction = XR_NULL_HANDLE;
     XrAction thumbClickAction = XR_NULL_HANDLE;
     XrPath handPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
 
     bool prevButtonA = false;
     bool prevButtonB = false;
+    bool prevButtonX = false;
     bool prevThumbClickL = false;
 
     OcclusionMode occlusionMode = OcclusionMode::Soft;
-    float depthBias = 0.03f;
+    float depthBias = 0.02f;
 
     ControllerState controllers[2];
-    FloatingPanel panels[kMaxPanels];
+    FloatingPanel panels[kTotalPanels];
     XrRenderer renderer;
-
-    std::mutex stateMutex;
-    std::vector<std::string> pendingUrls;
 
     JNIEnv* GetJniEnv() {
         JNIEnv* env = nullptr;
@@ -165,12 +163,17 @@ public:
         return env;
     }
 
-    void ShowToast(const char* msg) {
-        if (!vm || !activityObj || !midShowToast) return;
+    void PushSettingsState() {
+        if (!vm || !activityObj || !midUpdateSettingsState) return;
         JNIEnv* env = GetJniEnv();
-        jstring jmsg = env->NewStringUTF(msg);
-        env->CallVoidMethod(activityObj, midShowToast, jmsg);
-        env->DeleteLocalRef(jmsg);
+        jstring jstatus = env->NewStringUTF(depthStatusText.c_str());
+        env->CallVoidMethod(
+            activityObj, midUpdateSettingsState,
+            static_cast<jint>(occlusionMode),
+            depthBias,
+            jstatus,
+            lastFrameHadDepth ? JNI_TRUE : JNI_FALSE);
+        env->DeleteLocalRef(jstatus);
     }
 
     bool InitEGL() {
@@ -180,14 +183,9 @@ public:
         if (!eglInitialize(eglDisplay, &major, &minor)) return false;
 
         const EGLint configAttribs[] = {
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
-            EGL_ALPHA_SIZE, 8,
-            EGL_DEPTH_SIZE, 24,
-            EGL_SAMPLE_BUFFERS, 0,
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-            EGL_NONE
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+            EGL_DEPTH_SIZE, 24, EGL_SAMPLE_BUFFERS, 0,
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE
         };
         EGLint numConfigs = 0;
         eglChooseConfig(eglDisplay, configAttribs, &eglConfig, 1, &numConfigs);
@@ -214,7 +212,6 @@ public:
             pfnInitLoader(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&loaderInfo));
         }
 
-        // Check supported extensions
         uint32_t extCount = 0;
         xrEnumerateInstanceExtensionProperties(nullptr, 0, &extCount, nullptr);
         std::vector<XrExtensionProperties> exts(extCount, {XR_TYPE_EXTENSION_PROPERTIES});
@@ -238,6 +235,8 @@ public:
         if (hasExt(XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME)) {
             enabledExts.push_back(XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME);
             depthApiSupported = true;
+        } else {
+            depthStatusText = "NO_EXT";
         }
 
         XrInstanceCreateInfoAndroidKHR androidInfo{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
@@ -247,26 +246,19 @@ public:
         XrInstanceCreateInfo createInfo{XR_TYPE_INSTANCE_CREATE_INFO};
         createInfo.next = &androidInfo;
         strcpy(createInfo.applicationInfo.applicationName, "QuestDepthPanels");
-        createInfo.applicationInfo.applicationVersion = 1;
+        createInfo.applicationInfo.applicationVersion = 2;
         strcpy(createInfo.applicationInfo.engineName, "OpenXR-Custom");
-        createInfo.applicationInfo.engineVersion = 1;
+        createInfo.applicationInfo.engineVersion = 2;
         createInfo.applicationInfo.apiVersion = XR_API_VERSION_1_0;
         createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExts.size());
         createInfo.enabledExtensionNames = enabledExts.data();
 
-        if (XR_FAILED(xrCreateInstance(&createInfo, &instance))) {
-            LOGE("xrCreateInstance failed");
-            return false;
-        }
+        if (XR_FAILED(xrCreateInstance(&createInfo, &instance))) return false;
 
         XrSystemGetInfo sysInfo{XR_TYPE_SYSTEM_GET_INFO};
         sysInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-        if (XR_FAILED(xrGetSystem(instance, &sysInfo, &systemId))) {
-            LOGE("xrGetSystem failed");
-            return false;
-        }
+        if (XR_FAILED(xrGetSystem(instance, &sysInfo, &systemId))) return false;
 
-        // Verify Depth API hardware support on Quest 3 / 3S
         if (depthApiSupported) {
             XrSystemEnvironmentDepthPropertiesMETA depthProps{
                 XR_TYPE_SYSTEM_ENVIRONMENT_DEPTH_PROPERTIES_META};
@@ -274,11 +266,9 @@ public:
             sysProps.next = &depthProps;
             xrGetSystemProperties(instance, systemId, &sysProps);
             depthApiSupported = (depthProps.supportsEnvironmentDepth == XR_TRUE);
-            LOGI("Depth API supported: %d, handRemoval supported: %d",
-                 depthApiSupported, depthProps.supportsHandRemoval);
+            if (!depthApiSupported) depthStatusText = "UNSUPP";
         }
 
-        // Required OpenGL ES requirements query before xrCreateSession
         PFN_xrGetOpenGLESGraphicsRequirementsKHR pfnGetReqs = nullptr;
         xrGetInstanceProcAddr(instance, "xrGetOpenGLESGraphicsRequirementsKHR",
                               reinterpret_cast<PFN_xrVoidFunction*>(&pfnGetReqs));
@@ -293,12 +283,8 @@ public:
         XrSessionCreateInfo sessionInfo{XR_TYPE_SESSION_CREATE_INFO};
         sessionInfo.next = &binding;
         sessionInfo.systemId = systemId;
-        if (XR_FAILED(xrCreateSession(instance, &sessionInfo, &session))) {
-            LOGE("xrCreateSession failed");
-            return false;
-        }
+        if (XR_FAILED(xrCreateSession(instance, &sessionInfo, &session))) return false;
 
-        // Spaces
         XrPosef identity{{0, 0, 0, 1}, {0, 0, 0}};
         XrReferenceSpaceCreateInfo spaceInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
         spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR;
@@ -310,16 +296,11 @@ public:
         spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
         xrCreateReferenceSpace(session, &spaceInfo, &headSpace);
 
-        // Load extension functions
         if (passthroughSupported) {
             xrGetInstanceProcAddr(instance, "xrCreatePassthroughFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnCreatePassthroughFB));
             xrGetInstanceProcAddr(instance, "xrDestroyPassthroughFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnDestroyPassthroughFB));
-            xrGetInstanceProcAddr(instance, "xrPassthroughStartFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnPassthroughStartFB));
-            xrGetInstanceProcAddr(instance, "xrPassthroughPauseFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnPassthroughPauseFB));
             xrGetInstanceProcAddr(instance, "xrCreatePassthroughLayerFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnCreatePassthroughLayerFB));
             xrGetInstanceProcAddr(instance, "xrDestroyPassthroughLayerFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnDestroyPassthroughLayerFB));
-            xrGetInstanceProcAddr(instance, "xrPassthroughLayerResumeFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnPassthroughLayerResumeFB));
-            xrGetInstanceProcAddr(instance, "xrPassthroughLayerPauseFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnPassthroughLayerPauseFB));
             InitPassthrough();
         }
 
@@ -349,25 +330,38 @@ public:
             layerInfo.passthrough = passthrough;
             layerInfo.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
             layerInfo.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
-            if (XR_SUCCEEDED(pfnCreatePassthroughLayerFB(session, &layerInfo, &passthroughLayer))) {
-                LOGI("Passthrough underlay initialized");
-            }
+            pfnCreatePassthroughLayerFB(session, &layerInfo, &passthroughLayer);
         }
     }
 
     void TryStartDepthProvider() {
-        if (!depthApiSupported || depthActive || !scenePermissionGranted.load()) return;
-        if (!pfnCreateDepthProvider || !pfnCreateDepthSwapchain || !pfnStartDepthProvider) return;
-
-        XrEnvironmentDepthProviderCreateInfoMETA providerInfo{
-            XR_TYPE_ENVIRONMENT_DEPTH_PROVIDER_CREATE_INFO_META};
-        providerInfo.createFlags = 0;
-        if (XR_FAILED(pfnCreateDepthProvider(session, &providerInfo, &depthProvider))) {
-            LOGW("Failed to create environment depth provider");
+        if (!depthApiSupported || depthActive) return;
+        if (!scenePermissionGranted.load()) {
+            depthStatusText = "NO_PERM";
+            return;
+        }
+        if (sessionState != XR_SESSION_STATE_VISIBLE &&
+            sessionState != XR_SESSION_STATE_FOCUSED &&
+            sessionState != XR_SESSION_STATE_READY &&
+            sessionState != XR_SESSION_STATE_SYNCHRONIZED) {
+            return;
+        }
+        if (!pfnCreateDepthProvider || !pfnCreateDepthSwapchain || !pfnStartDepthProvider) {
+            depthStatusText = "NO_PFN";
             return;
         }
 
-        // Explicitly KEEP hands inside the depth map so real hands occlude 2D panels!
+        if (depthProvider == XR_NULL_HANDLE) {
+            XrEnvironmentDepthProviderCreateInfoMETA providerInfo{
+                XR_TYPE_ENVIRONMENT_DEPTH_PROVIDER_CREATE_INFO_META};
+            XrResult r = pfnCreateDepthProvider(session, &providerInfo, &depthProvider);
+            if (XR_FAILED(r)) {
+                depthStatusText = "ERR_PROV(" + std::to_string(static_cast<int>(r)) + ")";
+                LOGW("xrCreateEnvironmentDepthProviderMETA failed: %d", r);
+                return;
+            }
+        }
+
         if (pfnSetHandRemoval) {
             XrEnvironmentDepthHandRemovalSetInfoMETA handRemoval{
                 XR_TYPE_ENVIRONMENT_DEPTH_HAND_REMOVAL_SET_INFO_META};
@@ -375,25 +369,32 @@ public:
             pfnSetHandRemoval(depthProvider, &handRemoval);
         }
 
-        XrEnvironmentDepthSwapchainCreateInfoMETA scInfo{
-            XR_TYPE_ENVIRONMENT_DEPTH_SWAPCHAIN_CREATE_INFO_META};
-        scInfo.createFlags = 0;
-        if (XR_FAILED(pfnCreateDepthSwapchain(depthProvider, &scInfo, &depthSwapchain))) {
-            LOGW("Failed to create environment depth swapchain");
-            return;
+        if (depthSwapchain == XR_NULL_HANDLE) {
+            XrEnvironmentDepthSwapchainCreateInfoMETA scInfo{
+                XR_TYPE_ENVIRONMENT_DEPTH_SWAPCHAIN_CREATE_INFO_META};
+            XrResult r = pfnCreateDepthSwapchain(depthProvider, &scInfo, &depthSwapchain);
+            if (XR_FAILED(r)) {
+                depthStatusText = "ERR_SC(" + std::to_string(static_cast<int>(r)) + ")";
+                LOGW("xrCreateEnvironmentDepthSwapchainMETA failed: %d", r);
+                return;
+            }
+            uint32_t imgCount = 0;
+            pfnEnumDepthImages(depthSwapchain, 0, &imgCount, nullptr);
+            depthImages.resize(imgCount, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+            pfnEnumDepthImages(depthSwapchain, imgCount, &imgCount,
+                               reinterpret_cast<XrSwapchainImageBaseHeader*>(depthImages.data()));
         }
 
-        uint32_t imgCount = 0;
-        pfnEnumDepthImages(depthSwapchain, 0, &imgCount, nullptr);
-        depthImages.resize(imgCount, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
-        pfnEnumDepthImages(depthSwapchain, imgCount, &imgCount,
-                           reinterpret_cast<XrSwapchainImageBaseHeader*>(depthImages.data()));
-
-        if (XR_SUCCEEDED(pfnStartDepthProvider(depthProvider))) {
+        XrResult rStart = pfnStartDepthProvider(depthProvider);
+        if (XR_SUCCEEDED(rStart)) {
             depthActive = true;
-            LOGI("Depth API started with %u swapchain textures (hands occlusion ON)", imgCount);
-            ShowToast("Depth API active: Soft Occlusion ON");
+            depthStatusText = "ACTIVE";
+            LOGI("Depth API ACTIVE (%zu textures)", depthImages.size());
+        } else {
+            depthStatusText = "ERR_START(" + std::to_string(static_cast<int>(rStart)) + ")";
+            LOGW("xrStartEnvironmentDepthProviderMETA failed: %d", rStart);
         }
+        PushSettingsState();
     }
 
     void InitSwapchains() {
@@ -438,7 +439,6 @@ public:
         XrActionSetCreateInfo setInfo{XR_TYPE_ACTION_SET_CREATE_INFO};
         strcpy(setInfo.actionSetName, "mr_panels_actions");
         strcpy(setInfo.localizedActionSetName, "MR Panels Controls");
-        setInfo.priority = 0;
         xrCreateActionSet(instance, &setInfo, &actionSet);
 
         xrStringToPath(instance, "/user/hand/left", &handPaths[0]);
@@ -464,6 +464,7 @@ public:
         thumbstickAction = createAction("thumbstick", "Thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT, true);
         buttonAAction = createAction("button_a", "New Panel", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
         buttonBAction = createAction("button_b", "Occlusion Mode", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
+        buttonXAction = createAction("button_x", "Toggle Settings", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
         thumbClickAction = createAction("thumb_click", "Depth Bias", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
 
         auto bindPath = [&](XrAction action, const char* pathStr) {
@@ -472,7 +473,6 @@ public:
             return XrActionSuggestedBinding{action, p};
         };
 
-        // Strictly Touch controllers ONLY (no hand-tracking input profile)
         std::vector<XrActionSuggestedBinding> bindings = {
             bindPath(aimPoseAction, "/user/hand/left/input/aim/pose"),
             bindPath(aimPoseAction, "/user/hand/right/input/aim/pose"),
@@ -484,6 +484,7 @@ public:
             bindPath(thumbstickAction, "/user/hand/right/input/thumbstick"),
             bindPath(buttonAAction, "/user/hand/right/input/a/click"),
             bindPath(buttonBAction, "/user/hand/right/input/b/click"),
+            bindPath(buttonXAction, "/user/hand/left/input/x/click"),
             bindPath(thumbClickAction, "/user/hand/left/input/thumbstick/click")
         };
 
@@ -509,29 +510,43 @@ public:
         }
     }
 
+    void InitSettingsPanel() {
+        auto& s = panels[kSettingsPanelIdx];
+        s.id = kSettingsPanelIdx;
+        s.active = true;
+        s.isSettings = true;
+        s.externalTexId = renderer.CreateExternalTexture();
+        s.width = 0.72f;
+        s.height = 0.40f;
+        s.position = {0.0f, 0.94f, -1.05f};
+        s.orientation = QuatLookAtYUp({0.0f, 0.0f, 1.0f});
+
+        JNIEnv* env = GetJniEnv();
+        env->CallVoidMethod(activityObj, midCreateSettings, static_cast<jint>(s.externalTexId));
+        PushSettingsState();
+    }
+
     int SpawnPanelInFront(const char* url, float yawOffsetDeg = 0.0f) {
         int slot = -1;
-        for (int i = 0; i < kMaxPanels; ++i) {
+        for (int i = 0; i < kMaxWebPanels; ++i) {
             if (!panels[i].active) {
                 slot = i;
                 break;
             }
         }
-        if (slot < 0) {
-            ShowToast("Max 4 panels open");
-            return -1;
-        }
+        if (slot < 0) return -1;
 
         auto& p = panels[slot];
         p.id = slot;
         p.active = true;
+        p.isSettings = false;
         p.externalTexId = renderer.CreateExternalTexture();
         p.width = 1.05f;
         p.height = 0.59f;
 
         float angle = yawOffsetDeg * (3.14159265f / 180.0f);
         float dist = 1.25f;
-        p.position = {std::sin(angle) * dist, 1.38f, -std::cos(angle) * dist};
+        p.position = {std::sin(angle) * dist, 1.42f, -std::cos(angle) * dist};
         p.orientation = QuatLookAtYUp({-p.position.x, 0.0f, -p.position.z});
 
         JNIEnv* env = GetJniEnv();
@@ -543,13 +558,29 @@ public:
         return slot;
     }
 
+    void ApplyPendingSettingsAction() {
+        int act = pendingSettingsAction.exchange(0);
+        if (act == 0) return;
+        switch (act) {
+            case 1: occlusionMode = OcclusionMode::Soft; break;
+            case 2: occlusionMode = OcclusionMode::Hard; break;
+            case 3: occlusionMode = OcclusionMode::Off; break;
+            case 4: occlusionMode = OcclusionMode::DebugView; break;
+            case 5: depthBias = std::max(0.0f, depthBias - 0.01f); break;
+            case 6: depthBias = std::min(0.20f, depthBias + 0.01f); break;
+            case 7: SpawnPanelInFront("https://m.youtube.com", -22.0f); break;
+            case 8: SpawnPanelInFront("https://www.google.com", 22.0f); break;
+            default: break;
+        }
+        PushSettingsState();
+    }
+
     RayHit IntersectPanels(const Vec3& origin, const Vec3& dir) {
         RayHit best;
-        for (int i = 0; i < kMaxPanels; ++i) {
+        for (int i = 0; i < kTotalPanels; ++i) {
             const auto& p = panels[i];
             if (!p.active) continue;
 
-            // Transform ray into panel local space
             XrQuaternionf invQ = QuatConjugate(p.orientation);
             Vec3 localOrigin = Rotate(invQ, origin - p.position);
             Vec3 localDir = Rotate(invQ, dir);
@@ -559,10 +590,9 @@ public:
             if (t <= 0.05f || t >= best.distance) continue;
 
             Vec3 hitLocal = localOrigin + localDir * t;
-
-            // Check content area
             float halfW = p.width * 0.5f;
             float halfH = p.height * 0.5f;
+
             if (hitLocal.x >= -halfW && hitLocal.x <= halfW &&
                 hitLocal.y >= -halfH && hitLocal.y <= halfH) {
                 best.panelIdx = i;
@@ -570,11 +600,10 @@ public:
                 best.distance = t;
                 best.worldPos = origin + dir * t;
                 best.uvX = (hitLocal.x + halfW) / p.width;
-                best.uvY = 1.0f - (hitLocal.y + halfH) / p.height; // Android top-left origin
+                best.uvY = 1.0f - (hitLocal.y + halfH) / p.height;
                 continue;
             }
 
-            // Check top grab bar area
             float barMinY = halfH + 0.01f;
             float barMaxY = barMinY + kGrabBarHeight;
             if (hitLocal.x >= -halfW * 0.8f && hitLocal.x <= halfW * 0.8f &&
@@ -583,8 +612,6 @@ public:
                 best.isBar = true;
                 best.distance = t;
                 best.worldPos = origin + dir * t;
-                best.uvX = 0.5f;
-                best.uvY = 0.5f;
             }
         }
         return best;
@@ -597,55 +624,45 @@ public:
         syncInfo.activeActionSets = &activeSet;
         if (XR_FAILED(xrSyncActions(session, &syncInfo))) return;
 
-        for (int i = 0; i < kMaxPanels; ++i) {
+        for (int i = 0; i < kTotalPanels; ++i) {
             panels[i].hoveredContent = false;
             panels[i].hoveredBar = false;
         }
 
-        // Button A: spawn new floating panel
-        XrActionStateBoolean btnA{XR_TYPE_ACTION_STATE_BOOLEAN};
-        XrActionStateGetInfo getA{XR_TYPE_ACTION_STATE_GET_INFO};
-        getA.action = buttonAAction;
-        xrGetActionStateBoolean(session, &getA, &btnA);
-        if (btnA.currentState && !prevButtonA) {
-            SpawnPanelInFront("https://www.google.com", 18.0f);
-        }
-        prevButtonA = (btnA.currentState == XR_TRUE);
+        auto getBtn = [&](XrAction act) {
+            XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
+            XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+            gi.action = act;
+            xrGetActionStateBoolean(session, &gi, &st);
+            return st.currentState == XR_TRUE;
+        };
 
-        // Button B: cycle occlusion mode (Soft -> Hard -> Off)
-        XrActionStateBoolean btnB{XR_TYPE_ACTION_STATE_BOOLEAN};
-        XrActionStateGetInfo getB{XR_TYPE_ACTION_STATE_GET_INFO};
-        getB.action = buttonBAction;
-        xrGetActionStateBoolean(session, &getB, &btnB);
-        if (btnB.currentState && !prevButtonB) {
-            if (occlusionMode == OcclusionMode::Soft) {
-                occlusionMode = OcclusionMode::Hard;
-                ShowToast("Occlusion: HARD");
-            } else if (occlusionMode == OcclusionMode::Hard) {
-                occlusionMode = OcclusionMode::Off;
-                ShowToast("Occlusion: OFF");
-            } else {
-                occlusionMode = OcclusionMode::Soft;
-                ShowToast("Occlusion: SOFT");
-            }
-        }
-        prevButtonB = (btnB.currentState == XR_TRUE);
+        bool btnA = getBtn(buttonAAction);
+        if (btnA && !prevButtonA) SpawnPanelInFront("https://www.google.com", 20.0f);
+        prevButtonA = btnA;
 
-        // Left thumbstick click: cycle depth bias
-        XrActionStateBoolean thumbClick{XR_TYPE_ACTION_STATE_BOOLEAN};
-        XrActionStateGetInfo getTC{XR_TYPE_ACTION_STATE_GET_INFO};
-        getTC.action = thumbClickAction;
-        xrGetActionStateBoolean(session, &getTC, &thumbClick);
-        if (thumbClick.currentState && !prevThumbClickL) {
+        bool btnB = getBtn(buttonBAction);
+        if (btnB && !prevButtonB) {
+            int next = (static_cast<int>(occlusionMode) + 1) % 4;
+            occlusionMode = static_cast<OcclusionMode>(next);
+            PushSettingsState();
+        }
+        prevButtonB = btnB;
+
+        bool btnX = getBtn(buttonXAction);
+        if (btnX && !prevButtonX) {
+            panels[kSettingsPanelIdx].active = !panels[kSettingsPanelIdx].active;
+        }
+        prevButtonX = btnX;
+
+        bool tc = getBtn(thumbClickAction);
+        if (tc && !prevThumbClickL) {
             depthBias += 0.02f;
-            if (depthBias > 0.11f) depthBias = 0.01f;
-            char buf[64];
-            snprintf(buf, sizeof(buf), "Depth bias: %.2f", depthBias);
-            ShowToast(buf);
+            if (depthBias > 0.14f) depthBias = 0.0f;
+            PushSettingsState();
         }
-        prevThumbClickL = (thumbClick.currentState == XR_TRUE);
+        prevThumbClickL = tc;
 
-        // Update both Touch controllers
         JNIEnv* env = GetJniEnv();
         for (int h = 0; h < 2; ++h) {
             auto& c = controllers[h];
@@ -680,7 +697,6 @@ public:
             Vec3 origin{c.aimPose.position.x, c.aimPose.position.y, c.aimPose.position.z};
             Vec3 dir = Normalize(Rotate(c.aimPose.orientation, {0.0f, 0.0f, -1.0f}));
 
-            // Handle panel grabbing & moving
             if (c.grabbedPanel >= 0) {
                 auto& p = panels[c.grabbedPanel];
                 if (!c.gripDown) {
@@ -688,7 +704,7 @@ public:
                 } else {
                     c.grabDistance = std::clamp(c.grabDistance + c.thumbstick.y * 0.025f, 0.35f, 4.5f);
                     p.width = std::clamp(p.width + c.thumbstick.x * 0.015f, 0.35f, 2.8f);
-                    p.height = p.width * (9.0f / 16.0f);
+                    p.height = p.width * (p.isSettings ? (540.0f / 960.0f) : (9.0f / 16.0f));
                     p.position = origin + dir * c.grabDistance + c.grabOffset;
                     p.orientation = QuatLookAtYUp(origin - p.position);
                     p.hoveredBar = true;
@@ -699,22 +715,21 @@ public:
             RayHit hit = IntersectPanels(origin, dir);
             if (hit.panelIdx >= 0) {
                 auto& p = panels[hit.panelIdx];
+                if (c.gripDown && !c.prevGripDown) {
+                    c.grabbedPanel = hit.panelIdx;
+                    c.grabDistance = hit.distance;
+                    c.grabOffset = p.position - hit.worldPos;
+                    continue;
+                }
                 if (hit.isBar) {
                     p.hoveredBar = true;
-                    if (c.gripDown && !c.prevGripDown) {
-                        c.grabbedPanel = hit.panelIdx;
-                        c.grabDistance = hit.distance;
-                        c.grabOffset = p.position - hit.worldPos;
-                    }
                 } else {
                     p.hoveredContent = true;
-                    // Also allow grabbing panel from anywhere with Grip for convenience
-                    if (c.gripDown && !c.prevGripDown) {
-                        c.grabbedPanel = hit.panelIdx;
-                        c.grabDistance = hit.distance;
-                        c.grabOffset = p.position - hit.worldPos;
+                    if (p.isSettings) {
+                        if (c.triggerDown && !c.prevTriggerDown) {
+                            env->CallVoidMethod(activityObj, midSettingsClick, hit.uvX, hit.uvY);
+                        }
                     } else {
-                        // Send touch event to Android WebView (0=DOWN, 1=UP, 2=MOVE)
                         float px = hit.uvX * kDefaultPanelWidthPx;
                         float py = hit.uvY * kDefaultPanelHeightPx;
                         if (c.triggerDown && !c.prevTriggerDown) {
@@ -745,9 +760,8 @@ public:
                     XrSessionBeginInfo beginInfo{XR_TYPE_SESSION_BEGIN_INFO};
                     beginInfo.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                     xrBeginSession(session, &beginInfo);
-                    // Spawn initial panel (YouTube) and secondary panel
+                    InitSettingsPanel();
                     SpawnPanelInFront("https://m.youtube.com", 0.0f);
-                    SpawnPanelInFront("https://www.google.com", 32.0f);
                 } else if (sessionState == XR_SESSION_STATE_STOPPING) {
                     xrEndSession(session);
                 } else if (sessionState == XR_SESSION_STATE_EXITING ||
@@ -767,17 +781,20 @@ public:
         XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
         xrBeginFrame(session, &beginInfo);
 
-        // Start Depth API lazily once USE_SCENE permission is granted
-        if (depthStartPending.exchange(false)) {
+        ApplyPendingSettingsAction();
+
+        // Keep retrying Depth API startup cleanly until permission is granted & session is active
+        if (!depthActive && ++depthRetryCounter >= 45) {
+            depthRetryCounter = 0;
             TryStartDepthProvider();
         }
 
-        // Update all Android WebView SurfaceTextures on GL thread
         JNIEnv* env = GetJniEnv();
-        for (int i = 0; i < kMaxPanels; ++i) {
-            if (panels[i].active) {
-                env->CallVoidMethod(activityObj, midUpdatePanelTex, i);
-            }
+        for (int i = 0; i < kMaxWebPanels; ++i) {
+            if (panels[i].active) env->CallVoidMethod(activityObj, midUpdatePanelTex, i);
+        }
+        if (panels[kSettingsPanelIdx].active) {
+            env->CallVoidMethod(activityObj, midUpdateSettingsTex);
         }
 
         std::vector<XrCompositionLayerBaseHeader*> layers;
@@ -794,7 +811,6 @@ public:
         if (frameState.shouldRender == XR_TRUE) {
             ProcessInput(frameState.predictedDisplayTime);
 
-            // Acquire latest Depth API stereo texture for this frame
             XrEnvironmentDepthImageMETA depthImg{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_META};
             depthImg.views[0].type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_VIEW_META;
             depthImg.views[1].type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_VIEW_META;
@@ -810,7 +826,12 @@ public:
                 }
             }
 
-            // Locate stereo eyes
+            if (hasDepthFrame != lastFrameHadDepth || ++statusRefreshCounter >= 60) {
+                lastFrameHadDepth = hasDepthFrame;
+                statusRefreshCounter = 0;
+                PushSettingsState();
+            }
+
             XrViewState viewState{XR_TYPE_VIEW_STATE};
             uint32_t viewCount = static_cast<uint32_t>(viewConfigs.size());
             std::vector<XrView> views(viewCount, {XR_TYPE_VIEW});
@@ -840,7 +861,6 @@ public:
                                           depthRbos[i]);
                 glViewport(0, 0, w, h);
 
-                // Transparent clear so real-world Passthrough shows behind all panels
                 glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
                 glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
                 glEnable(GL_DEPTH_TEST);
@@ -864,27 +884,26 @@ public:
                     depthParams.reprojectionMatrix = Mat4::Mul(dProj, dView);
                 }
 
-                // Draw floating 2D panels
-                for (int pIdx = 0; pIdx < kMaxPanels; ++pIdx) {
+                // Draw all panels (WebView panels use full occlusion; Settings panel stays readable without occlusion)
+                for (int pIdx = 0; pIdx < kTotalPanels; ++pIdx) {
                     const auto& p = panels[pIdx];
                     if (!p.active) continue;
 
+                    DepthRenderParams pDepth = p.isSettings ? DepthRenderParams{} : depthParams;
                     Mat4 rot = Mat4::FromQuat(p.orientation);
                     Mat4 trans = Mat4::Translation(p.position);
                     Mat4 contentModel = Mat4::Mul(Mat4::Mul(trans, rot),
                                                   Mat4::Scale({p.width, p.height, 1.0f}));
                     renderer.DrawPanel(vp, contentModel, p.externalTexId, false,
-                                       p.hoveredContent, depthParams);
+                                       p.hoveredContent, pDepth);
 
-                    // Draw top grab bar
                     Vec3 barOffset = Rotate(p.orientation, {0.0f, p.height * 0.5f + kGrabBarHeight * 0.5f + 0.01f, 0.0f});
                     Mat4 barModel = Mat4::Mul(Mat4::Mul(Mat4::Translation(p.position + barOffset), rot),
                                               Mat4::Scale({p.width * 0.72f, kGrabBarHeight, 1.0f}));
                     renderer.DrawPanel(vp, barModel, p.externalTexId, true,
-                                       p.hoveredBar, depthParams);
+                                       p.hoveredBar, pDepth);
                 }
 
-                // Draw Touch controller pointer rays
                 for (int cIdx = 0; cIdx < 2; ++cIdx) {
                     const auto& c = controllers[cIdx];
                     if (!c.active) continue;
@@ -894,10 +913,10 @@ public:
                     float rayLen = (hit.panelIdx >= 0) ? hit.distance : 2.5f;
                     Vec3 end = start + dir * rayLen;
                     float rayColor[4] = {0.42f, 0.72f, 1.0f, (hit.panelIdx >= 0) ? 0.95f : 0.45f};
-                    renderer.DrawLine(vp, start, end, rayColor, depthParams);
+                    renderer.DrawLine(vp, start, end, rayColor, DepthRenderParams{});
                     if (hit.panelIdx >= 0) {
                         float dotColor[4] = {1.0f, 1.0f, 1.0f, 0.95f};
-                        renderer.DrawDot(vp, end, 0.016f, dotColor, depthParams);
+                        renderer.DrawDot(vp, end, 0.016f, dotColor, DepthRenderParams{});
                     }
                 }
 
@@ -927,19 +946,7 @@ public:
     }
 
     void Run() {
-        if (!InitEGL()) {
-            LOGE("EGL init failed");
-            return;
-        }
-        if (!renderer.Init()) {
-            LOGE("Renderer init failed");
-            return;
-        }
-        if (!InitOpenXR()) {
-            LOGE("OpenXR init failed");
-            return;
-        }
-        LOGI("QuestDepthPanels loop started");
+        if (!InitEGL() || !renderer.Init() || !InitOpenXR()) return;
         while (running.load()) {
             PollEvents();
             if (sessionState == XR_SESSION_STATE_READY ||
@@ -987,7 +994,10 @@ Java_com_questdepth_panels_MainActivity_nativeInit(JNIEnv* env, jobject thiz) {
     gApp.midCreatePanel = env->GetMethodID(cls, "createWebPanel", "(IIIILjava/lang/String;)V");
     gApp.midUpdatePanelTex = env->GetMethodID(cls, "updateWebPanelTexture", "(I)V");
     gApp.midSendTouch = env->GetMethodID(cls, "sendTouchToPanel", "(IIFF)V");
-    gApp.midShowToast = env->GetMethodID(cls, "showToast", "(Ljava/lang/String;)V");
+    gApp.midCreateSettings = env->GetMethodID(cls, "createSettingsPanel", "(I)V");
+    gApp.midUpdateSettingsTex = env->GetMethodID(cls, "updateSettingsTexture", "()V");
+    gApp.midUpdateSettingsState = env->GetMethodID(cls, "updateSettingsState", "(IFLjava/lang/String;Z)V");
+    gApp.midSettingsClick = env->GetMethodID(cls, "handleSettingsClick", "(FF)V");
 
     if (!gApp.running.exchange(true)) {
         gApp.renderThread = std::thread([]() { gApp.Run(); });
@@ -999,16 +1009,19 @@ Java_com_questdepth_panels_MainActivity_nativeOnScenePermissionResult(
     JNIEnv*, jobject, jboolean granted) {
     gApp.scenePermissionGranted.store(granted == JNI_TRUE);
     if (granted == JNI_TRUE) {
-        gApp.depthStartPending.store(true);
+        gApp.depthRetryCounter = 60; // Trigger immediate retry on next frame
     }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_questdepth_panels_MainActivity_nativeSettingsAction(JNIEnv*, jobject, jint actionId) {
+    gApp.pendingSettingsAction.store(actionId);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_questdepth_panels_MainActivity_nativeDestroy(JNIEnv* env, jobject) {
     gApp.running.store(false);
-    if (gApp.renderThread.joinable()) {
-        gApp.renderThread.join();
-    }
+    if (gApp.renderThread.joinable()) gApp.renderThread.join();
     if (gApp.activityObj) {
         env->DeleteGlobalRef(gApp.activityObj);
         gApp.activityObj = nullptr;
