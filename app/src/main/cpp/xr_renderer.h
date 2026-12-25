@@ -16,7 +16,10 @@ struct DepthRenderParams {
     GLuint textureArrayId = 0;
     int eyeIndex = 0;
     OcclusionMode mode = OcclusionMode::Soft;
-    float depthBias = 0.02f;
+    float depthBias = 0.02f; // meters (0.02 = 2 cm)
+    float nearZ = 0.1f;
+    float farZ = 100.0f;
+    bool isInfiniteFar = false;
     Mat4 reprojectionMatrix = Mat4::Identity();
 };
 
@@ -51,6 +54,7 @@ public:
 private:
     GLuint CompileShader(GLenum type, const char* source);
     GLuint LinkProgram(const char* vsSrc, const char* fsSrc);
+    void BindDepthTexture(const DepthRenderParams& depth, GLint unit);
 
     GLuint panelProgram_ = 0;
     GLuint solidProgram_ = 0;
@@ -59,7 +63,6 @@ private:
     GLuint lineVao_ = 0;
     GLuint lineVbo_ = 0;
 
-    // Panel uniforms
     GLint uPanelVP_ = -1;
     GLint uPanelModel_ = -1;
     GLint uPanelTex_ = -1;
@@ -71,15 +74,11 @@ private:
     GLint uPanelDepthEnabled_ = -1;
     GLint uPanelOccMode_ = -1;
     GLint uPanelDepthBias_ = -1;
+    GLint uPanelNearZ_ = -1;
+    GLint uPanelFarZ_ = -1;
+    GLint uPanelIsInf_ = -1;
 
-    // Solid uniforms
     GLint uSolidVP_ = -1;
     GLint uSolidModel_ = -1;
     GLint uSolidColor_ = -1;
-    GLint uSolidDepthTex_ = -1;
-    GLint uSolidDepthReproj_ = -1;
-    GLint uSolidDepthEye_ = -1;
-    GLint uSolidDepthEnabled_ = -1;
-    GLint uSolidOccMode_ = -1;
-    GLint uSolidDepthBias_ = -1;
 };

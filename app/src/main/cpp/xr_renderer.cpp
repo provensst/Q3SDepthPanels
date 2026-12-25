@@ -43,20 +43,36 @@ uniform mat4 uDepthReproj;
 uniform int uDepthEye;
 uniform int uDepthEnabled;
 uniform int uOccMode; // 0 = Off, 1 = Hard, 2 = Soft, 3 = DebugView
-uniform float uDepthBias;
+uniform float uDepthBias; // meters
+uniform float uNearZ;
+uniform float uFarZ;
+uniform int uIsInf;
 
 out vec4 fragColor;
 
-float sampleEnvDepth(vec2 uv) {
-    return texture(uDepthTex, vec3(clamp(uv, 0.0, 1.0), float(uDepthEye))).r;
+float linearizeDepth(float dTex) {
+    float d = clamp(dTex, 0.0, 0.99999);
+    if (uIsInf == 1) {
+        return uNearZ / max(1.0 - d, 0.00001);
+    }
+    float denom = uFarZ - d * (uFarZ - uNearZ);
+    return (uNearZ * uFarZ) / max(denom, 0.00001);
 }
 
-float computeOcclusionVisibility(vec3 worldPos, out float outVirtualDepth, out float outEnvDepth) {
-    outVirtualDepth = 0.0;
-    outEnvDepth = 1.0;
+float sampleEnvMeters(vec2 uv) {
+    float d = texture(uDepthTex, vec3(clamp(uv, 0.0, 1.0), float(uDepthEye))).r;
+    return linearizeDepth(d);
+}
+
+float computeOcclusion(vec3 worldPos, out float outVirtualMeters, out float outEnvMeters, out float outRawTex) {
+    outVirtualMeters = 10.0;
+    outEnvMeters = 10.0;
+    outRawTex = 1.0;
+
     if (uDepthEnabled == 0 || uOccMode == 0) {
         return 1.0;
     }
+
     vec4 depthClip = uDepthReproj * vec4(worldPos, 1.0);
     if (depthClip.w <= 0.0001) {
         return 1.0;
@@ -67,22 +83,27 @@ float computeOcclusionVisibility(vec3 worldPos, out float outVirtualDepth, out f
         return 1.0;
     }
 
-    float virtualDepth = ndc.z * 0.5 + 0.5;
-    float envDepth = sampleEnvDepth(uv);
-    outVirtualDepth = virtualDepth;
-    outEnvDepth = envDepth;
+    float virtualDepthTex = ndc.z * 0.5 + 0.5;
+    float virtualMeters = linearizeDepth(virtualDepthTex);
+    float rawEnv = texture(uDepthTex, vec3(uv, float(uDepthEye))).r;
+    float envMeters = linearizeDepth(rawEnv);
 
-    // Positive diff => real-world surface (hand, cup, wall) is CLOSER than panel fragment
-    float diff = virtualDepth - envDepth;
+    outVirtualMeters = virtualMeters;
+    outEnvMeters = envMeters;
+    outRawTex = rawEnv;
+
+    // Positive diffMeters => real hand/object is closer than the virtual panel (in meters)
+    float diffMeters = virtualMeters - envMeters;
 
     if (uOccMode == 1) {
-        return (diff > uDepthBias * 0.005) ? 0.0 : 1.0;
+        return (diffMeters > uDepthBias) ? 0.0 : 1.0;
     }
 
     if (uOccMode == 2) {
-        float bias = uDepthBias * 0.004;
-        float softness = 0.006;
-        float vis = 1.0 - smoothstep(bias, bias + softness, diff);
+        // Soft occlusion with 4 cm feather band and light spatial smoothing
+        float softness = 0.04;
+        float vis = 1.0 - smoothstep(uDepthBias, uDepthBias + softness, diffMeters);
+
         vec2 texel = vec2(1.0) / vec2(max(textureSize(uDepthTex, 0).xy, ivec2(1)));
         float sum = vis * 2.0;
         float w = 2.0;
@@ -91,8 +112,9 @@ float computeOcclusionVisibility(vec3 worldPos, out float outVirtualDepth, out f
             vec2(0.0, texel.y), vec2(0.0, -texel.y)
         );
         for (int i = 0; i < 4; ++i) {
-            float nDiff = virtualDepth - sampleEnvDepth(uv + offsets[i]);
-            sum += (1.0 - smoothstep(bias, bias + softness, nDiff));
+            float nMeters = sampleEnvMeters(uv + offsets[i]);
+            float nDiff = virtualMeters - nMeters;
+            sum += (1.0 - smoothstep(uDepthBias, uDepthBias + softness, nDiff));
             w += 1.0;
         }
         return sum / w;
@@ -102,21 +124,24 @@ float computeOcclusionVisibility(vec3 worldPos, out float outVirtualDepth, out f
 }
 
 void main() {
-    float vDepth = 0.0;
-    float eDepth = 1.0;
-    float vis = computeOcclusionVisibility(vWorldPos, vDepth, eDepth);
+    float vM = 10.0;
+    float eM = 10.0;
+    float rawEnv = 1.0;
+    float vis = computeOcclusion(vWorldPos, vM, eM, rawEnv);
 
     if (uOccMode == 3 && uIsBar == 0) {
-        // Debug visualization: shows raw Quest 3S depth difference (red = occluded/closer hand, green = clear)
         if (uDepthEnabled == 0) {
-            fragColor = vec4(0.8, 0.1, 0.1, 0.85);
+            fragColor = vec4(0.85, 0.08, 0.08, 0.9);
             return;
         }
-        float diff = vDepth - eDepth;
-        vec3 dbg = (diff > uDepthBias * 0.004)
-            ? vec3(1.0, 0.18, 0.18)
-            : vec3(0.15, clamp(eDepth * 1.1, 0.2, 1.0), 0.25);
-        fragColor = vec4(dbg * 0.9, 0.9);
+        // Bright red = closer real object (hand occludes panel)
+        // Grayscale = live Quest 3S depth map distance (near = bright, far = dark)
+        float distShade = clamp(1.0 - (eM / 3.5), 0.05, 1.0);
+        if (vM - eM > uDepthBias) {
+            fragColor = vec4(1.0, 0.15, 0.15, 0.92);
+        } else {
+            fragColor = vec4(distShade * 0.4, distShade, distShade * 0.65, 0.92);
+        }
         return;
     }
 
@@ -151,55 +176,19 @@ void main() {
 
 const char* kSolidVS = R"(#version 320 es
 layout(location = 0) in vec3 aPos;
-
 uniform mat4 uVP;
 uniform mat4 uModel;
-
-out vec3 vWorldPos;
-
 void main() {
-    vec4 worldPos = uModel * vec4(aPos, 1.0);
-    vWorldPos = worldPos.xyz;
-    gl_Position = uVP * worldPos;
+    gl_Position = uVP * uModel * vec4(aPos, 1.0);
 }
 )";
 
 const char* kSolidFS = R"(#version 320 es
-precision highp float;
-precision highp sampler2DArray;
-
-in vec3 vWorldPos;
-
+precision mediump float;
 uniform vec4 uColor;
-uniform sampler2DArray uDepthTex;
-uniform mat4 uDepthReproj;
-uniform int uDepthEye;
-uniform int uDepthEnabled;
-uniform int uOccMode;
-uniform float uDepthBias;
-
 out vec4 fragColor;
-
 void main() {
-    float vis = 1.0;
-    if (uDepthEnabled == 1 && (uOccMode == 1 || uOccMode == 2)) {
-        vec4 depthClip = uDepthReproj * vec4(vWorldPos, 1.0);
-        if (depthClip.w > 0.0001) {
-            vec3 ndc = depthClip.xyz / depthClip.w;
-            vec2 uv = ndc.xy * 0.5 + 0.5;
-            if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
-                float virtualDepth = ndc.z * 0.5 + 0.5;
-                float envDepth = texture(uDepthTex, vec3(uv, float(uDepthEye))).r;
-                float diff = virtualDepth - envDepth;
-                float bias = uDepthBias * 0.004;
-                vis = (uOccMode == 1)
-                    ? ((diff > bias) ? 0.0 : 1.0)
-                    : (1.0 - smoothstep(bias, bias + 0.006, diff));
-            }
-        }
-    }
-    if (vis <= 0.01) discard;
-    fragColor = vec4(uColor.rgb * uColor.a * vis, uColor.a * vis);
+    fragColor = vec4(uColor.rgb * uColor.a, uColor.a);
 }
 )";
 
@@ -270,16 +259,13 @@ bool XrRenderer::Init() {
     uPanelDepthEnabled_ = glGetUniformLocation(panelProgram_, "uDepthEnabled");
     uPanelOccMode_ = glGetUniformLocation(panelProgram_, "uOccMode");
     uPanelDepthBias_ = glGetUniformLocation(panelProgram_, "uDepthBias");
+    uPanelNearZ_ = glGetUniformLocation(panelProgram_, "uNearZ");
+    uPanelFarZ_ = glGetUniformLocation(panelProgram_, "uFarZ");
+    uPanelIsInf_ = glGetUniformLocation(panelProgram_, "uIsInf");
 
     uSolidVP_ = glGetUniformLocation(solidProgram_, "uVP");
     uSolidModel_ = glGetUniformLocation(solidProgram_, "uModel");
     uSolidColor_ = glGetUniformLocation(solidProgram_, "uColor");
-    uSolidDepthTex_ = glGetUniformLocation(solidProgram_, "uDepthTex");
-    uSolidDepthReproj_ = glGetUniformLocation(solidProgram_, "uDepthReproj");
-    uSolidDepthEye_ = glGetUniformLocation(solidProgram_, "uDepthEye");
-    uSolidDepthEnabled_ = glGetUniformLocation(solidProgram_, "uDepthEnabled");
-    uSolidOccMode_ = glGetUniformLocation(solidProgram_, "uOccMode");
-    uSolidDepthBias_ = glGetUniformLocation(solidProgram_, "uDepthBias");
 
     const float quadVerts[] = {
         -0.5f, -0.5f, 0.0f,  0.0f, 0.0f,
@@ -310,7 +296,6 @@ bool XrRenderer::Init() {
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
 
     glBindVertexArray(0);
-    LOGI("XrRenderer initialized successfully");
     return true;
 }
 
@@ -336,6 +321,18 @@ GLuint XrRenderer::CreateExternalTexture() {
     return tex;
 }
 
+void XrRenderer::BindDepthTexture(const DepthRenderParams& depth, GLint unit) {
+    if (!depth.enabled || depth.textureArrayId == 0) return;
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, depth.textureArrayId);
+    // Crucial on Qualcomm Adreno (Quest 3S): disable mipmap requirement & shadow compare mode
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+}
+
 void XrRenderer::DrawPanel(
     const Mat4& viewProj,
     const Mat4& model,
@@ -358,11 +355,13 @@ void XrRenderer::DrawPanel(
     glUniform1i(uPanelOccMode_, static_cast<int>(depth.mode));
     glUniform1i(uPanelDepthEye_, depth.eyeIndex);
     glUniform1f(uPanelDepthBias_, depth.depthBias);
+    glUniform1f(uPanelNearZ_, depth.nearZ);
+    glUniform1f(uPanelFarZ_, depth.farZ);
+    glUniform1i(uPanelIsInf_, depth.isInfiniteFar ? 1 : 0);
     glUniformMatrix4fv(uPanelDepthReproj_, 1, GL_FALSE, depth.reprojectionMatrix.m);
 
     if (depth.enabled && depth.textureArrayId != 0) {
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, depth.textureArrayId);
+        BindDepthTexture(depth, 1);
         glUniform1i(uPanelDepthTex_, 1);
     }
 
@@ -376,31 +375,17 @@ void XrRenderer::DrawLine(
     const Vec3& start,
     const Vec3& end,
     const float color[4],
-    const DepthRenderParams& depth) {
+    const DepthRenderParams&) {
 
     const float verts[6] = {
         start.x, start.y, start.z,
         end.x, end.y, end.z
     };
-
     Mat4 id = Mat4::Identity();
     glUseProgram(solidProgram_);
     glUniformMatrix4fv(uSolidVP_, 1, GL_FALSE, viewProj.m);
     glUniformMatrix4fv(uSolidModel_, 1, GL_FALSE, id.m);
     glUniform4fv(uSolidColor_, 1, color);
-
-    glUniform1i(uSolidDepthEnabled_, depth.enabled ? 1 : 0);
-    glUniform1i(uSolidOccMode_, static_cast<int>(depth.mode));
-    glUniform1i(uSolidDepthEye_, depth.eyeIndex);
-    glUniform1f(uSolidDepthBias_, depth.depthBias);
-    glUniformMatrix4fv(uSolidDepthReproj_, 1, GL_FALSE, depth.reprojectionMatrix.m);
-
-    if (depth.enabled && depth.textureArrayId != 0) {
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, depth.textureArrayId);
-        glUniform1i(uSolidDepthTex_, 1);
-    }
-
     glBindVertexArray(lineVao_);
     glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
@@ -414,26 +399,13 @@ void XrRenderer::DrawDot(
     const Vec3& pos,
     float radius,
     const float color[4],
-    const DepthRenderParams& depth) {
+    const DepthRenderParams&) {
 
     Mat4 model = Mat4::Mul(Mat4::Translation(pos), Mat4::Scale({radius, radius, radius}));
     glUseProgram(solidProgram_);
     glUniformMatrix4fv(uSolidVP_, 1, GL_FALSE, viewProj.m);
     glUniformMatrix4fv(uSolidModel_, 1, GL_FALSE, model.m);
     glUniform4fv(uSolidColor_, 1, color);
-
-    glUniform1i(uSolidDepthEnabled_, depth.enabled ? 1 : 0);
-    glUniform1i(uSolidOccMode_, static_cast<int>(depth.mode));
-    glUniform1i(uSolidDepthEye_, depth.eyeIndex);
-    glUniform1f(uSolidDepthBias_, depth.depthBias);
-    glUniformMatrix4fv(uSolidDepthReproj_, 1, GL_FALSE, depth.reprojectionMatrix.m);
-
-    if (depth.enabled && depth.textureArrayId != 0) {
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, depth.textureArrayId);
-        glUniform1i(uSolidDepthTex_, 1);
-    }
-
     glBindVertexArray(quadVao_);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glBindVertexArray(0);

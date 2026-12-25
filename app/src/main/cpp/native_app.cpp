@@ -878,6 +878,9 @@ public:
                 depthParams.eyeIndex = static_cast<int>(i);
                 if (hasDepthFrame) {
                     depthParams.textureArrayId = depthImages[depthImg.swapchainIndex].image;
+                    depthParams.nearZ = depthImg.nearZ;
+                    depthParams.farZ = depthImg.farZ;
+                    depthParams.isInfiniteFar = std::isinf(depthImg.farZ) || (depthImg.farZ <= depthImg.nearZ);
                     Mat4 dView = Mat4::InverseRigid(depthImg.views[i].pose);
                     Mat4 dProj = Mat4::ProjectionFromFov(depthImg.views[i].fov,
                                                          depthImg.nearZ, depthImg.farZ);
