@@ -53,30 +53,38 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hiddenContainer: FrameLayout
     private val panels = ConcurrentHashMap<Int, WebPanel>()
 
-    // Dedicated crisp VR Settings Panel rendered via Canvas -> SurfaceTexture
     private var settingsTex: SurfaceTexture? = null
     private var settingsSurface: Surface? = null
-    private val settingsW = 960
-    private val settingsH = 540
+    private val settingsW = 1024
+    private val settingsH = 660
+
     private var statusPerm = "WAIT"
     private var statusDepth = "INIT"
     private var statusFrames = "NO"
     private var currentMode = 2 // 0=Off, 1=Hard, 2=Soft, 3=Debug
-    private var currentBias = 0.02f
+    private var currentBias = 0.035f
+    private var currentHaloTrim = 0.018f
+    private var isPlankGame = false
+    private var fallAltitude = 120.0f
 
     private val settingsButtons = listOf(
         // Row 1: Occlusion mode
-        SettingsButton(1, "SOFT",  RectF(40f, 180f, 250f, 265f)),
-        SettingsButton(2, "HARD",  RectF(270f, 180f, 480f, 265f)),
-        SettingsButton(3, "OFF",   RectF(500f, 180f, 700f, 265f)),
-        SettingsButton(4, "DEBUG", RectF(720f, 180f, 920f, 265f)),
-        // Row 2: Depth bias
-        SettingsButton(5, "- BIAS", RectF(40f, 300f, 310f, 380f)),
-        SettingsButton(6, "+ BIAS", RectF(650f, 300f, 920f, 380f)),
-        // Row 3: Quick actions
-        SettingsButton(7, "+ YouTube", RectF(40f, 415f, 320f, 495f)),
-        SettingsButton(8, "+ Google",  RectF(340f, 415f, 620f, 495f)),
-        SettingsButton(9, "Разрешение", RectF(640f, 415f, 920f, 495f))
+        SettingsButton(1, "SOFT",  RectF(40f, 165f, 265f, 240f)),
+        SettingsButton(2, "HARD",  RectF(285f, 165f, 505f, 240f)),
+        SettingsButton(3, "OFF",   RectF(525f, 165f, 745f, 240f)),
+        SettingsButton(4, "DEBUG", RectF(765f, 165f, 984f, 240f)),
+        // Row 2: Halo trim (anti-outline!)
+        SettingsButton(10, "- ОРЕОЛ", RectF(40f, 270f, 320f, 345f)),
+        SettingsButton(11, "+ ОРЕОЛ", RectF(704f, 270f, 984f, 345f)),
+        // Row 3: Depth bias
+        SettingsButton(5, "- BIAS", RectF(40f, 370f, 320f, 445f)),
+        SettingsButton(6, "+ BIAS", RectF(704f, 370f, 984f, 445f)),
+        // Row 4: Mode switch & actions
+        SettingsButton(12, "ИГРА: ДОЩЕЧКА", RectF(40f, 480f, 490f, 565f)),
+        SettingsButton(13, "Сброс / Старт",  RectF(515f, 480f, 750f, 565f)),
+        SettingsButton(7,  "+ YouTube",      RectF(770f, 480f, 984f, 565f)),
+        // Row 5: Permission retry
+        SettingsButton(9, "Повторить запрос USE_SCENE", RectF(40f, 580f, 984f, 635f))
     )
 
     private external fun nativeInit()
@@ -86,10 +94,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         hiddenContainer = FrameLayout(this)
         setContentView(hiddenContainer)
-
         nativeInit()
         checkAndRequestScenePermission()
     }
@@ -134,9 +140,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Suppress("unused")
-    fun updateSettingsState(mode: Int, bias: Float, depthStatus: String, framesOk: Boolean) {
+    fun updateSettingsState(
+        mode: Int,
+        bias: Float,
+        haloTrim: Float,
+        plankActive: Boolean,
+        altitude: Float,
+        depthStatus: String,
+        framesOk: Boolean
+    ) {
         currentMode = mode
         currentBias = bias
+        currentHaloTrim = haloTrim
+        isPlankGame = plankActive
+        fallAltitude = altitude
         statusDepth = depthStatus
         statusFrames = if (framesOk) "OK" else "NONE"
         drawSettingsCanvas()
@@ -175,70 +192,86 @@ class MainActivity : AppCompatActivity() {
         } ?: return
 
         try {
-            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            bgPaint.color = Color.parseColor("#111622")
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#0F1522")
+            }
             canvas.drawRoundRect(0f, 0f, settingsW.toFloat(), settingsH.toFloat(), 28f, 28f, bgPaint)
 
             val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
                 strokeWidth = 5f
-                color = Color.parseColor("#3B82F6")
+                color = if (isPlankGame) Color.parseColor("#F59E0B") else Color.parseColor("#3B82F6")
             }
             canvas.drawRoundRect(3f, 3f, settingsW - 3f, settingsH - 3f, 28f, 28f, borderPaint)
 
             val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
-                textSize = 40f
+                textSize = 38f
                 isFakeBoldText = true
             }
-            canvas.drawText("Quest Depth Panels — Настройки", 40f, 64f, titlePaint)
+            val title = if (isPlankGame)
+                String.format("ДОЩЕЧКА 120м — Высота: %.1f м", fallAltitude)
+            else
+                "Quest Depth Panels v4 — Настройки"
+            canvas.drawText(title, 40f, 58f, titlePaint)
 
             val infoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 28f
+                textSize = 26f
                 color = if (statusFrames == "OK") Color.parseColor("#4ADE80")
                         else Color.parseColor("#F87171")
             }
             canvas.drawText(
-                "USE_SCENE: $statusPerm   |   Depth API: $statusDepth   |   Кадры глубины: $statusFrames",
-                40f, 118f, infoPaint
+                "USE_SCENE: $statusPerm   |   Depth: $statusDepth   |   Кадры: $statusFrames",
+                40f, 106f, infoPaint
             )
 
             val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.parseColor("#94A3B8")
-                textSize = 24f
+                textSize = 22f
             }
-            canvas.drawText("Режим окклюзии руками:", 40f, 162f, labelPaint)
+            canvas.drawText("Режим окклюзии (пальцы / тело в игре):", 40f, 148f, labelPaint)
 
             val btnPaint = Paint(Paint.ANTI_ALIAS_FLAG)
             val btnText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
-                textSize = 30f
+                textSize = 28f
                 textAlign = Paint.Align.CENTER
                 isFakeBoldText = true
             }
 
             for (btn in settingsButtons) {
+                val label = if (btn.id == 12 && isPlankGame) "◀ НАЗАД К ОКНАМ" else btn.label
                 val active = (btn.id == 1 && currentMode == 2) ||
                              (btn.id == 2 && currentMode == 1) ||
                              (btn.id == 3 && currentMode == 0) ||
                              (btn.id == 4 && currentMode == 3)
                 btnPaint.color = when {
                     active -> Color.parseColor("#2563EB")
-                    btn.id == 9 -> Color.parseColor("#7C3AED")
+                    btn.id == 12 && isPlankGame -> Color.parseColor("#0EA5E9")
+                    btn.id == 12 -> Color.parseColor("#D97706")
+                    btn.id == 13 -> Color.parseColor("#16A34A")
+                    btn.id == 9 -> Color.parseColor("#475569")
                     else -> Color.parseColor("#1E293B")
                 }
-                canvas.drawRoundRect(btn.rect, 16f, 16f, btnPaint)
+                canvas.drawRoundRect(btn.rect, 14f, 14f, btnPaint)
                 val cy = btn.rect.centerY() - (btnText.descent() + btnText.ascent()) / 2f
-                canvas.drawText(btn.label, btn.rect.centerX(), cy, btnText)
+                canvas.drawText(label, btn.rect.centerX(), cy, btnText)
             }
 
-            val biasText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val valText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
-                textSize = 34f
+                textSize = 30f
                 textAlign = Paint.Align.CENTER
                 isFakeBoldText = true
             }
-            canvas.drawText(String.format("Bias: %.2f", currentBias), settingsW / 2f, 352f, biasText)
+            canvas.drawText(
+                String.format("Обрезка ореола: %.1f см", currentHaloTrim * 100f),
+                settingsW / 2f, 318f, valText
+            )
+            canvas.drawText(
+                String.format("Bias: %.1f см", currentBias * 100f),
+                settingsW / 2f, 418f, valText
+            )
         } finally {
             try {
                 s.unlockCanvasAndPost(canvas)
@@ -334,7 +367,6 @@ class MainActivity : AppCompatActivity() {
 
     @Suppress("unused")
     fun showToast(message: String) {
-        // Status is rendered directly in VR on the Settings Panel
     }
 
     override fun onDestroy() {

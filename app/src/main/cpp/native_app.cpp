@@ -11,7 +11,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,7 +21,6 @@
 #define LOG_TAG "QuestDepthPanels"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
 
@@ -32,6 +30,9 @@ constexpr int kTotalPanels = 5;
 constexpr int kDefaultPanelWidthPx = 1280;
 constexpr int kDefaultPanelHeightPx = 720;
 constexpr float kGrabBarHeight = 0.065f;
+constexpr float kRooftopAltitude = 120.0f;
+constexpr float kPlankWidth = 0.30f;
+constexpr float kPlankLength = 2.80f;
 
 struct FloatingPanel {
     int id = -1;
@@ -44,6 +45,11 @@ struct FloatingPanel {
     float height = 0.59f;
     bool hoveredContent = false;
     bool hoveredBar = false;
+};
+
+struct Skyscraper {
+    float x, z, w, d, h;
+    float r, g, b;
 };
 
 struct RayHit {
@@ -148,12 +154,59 @@ public:
     bool prevButtonX = false;
     bool prevThumbClickL = false;
 
+    // Sharper default occlusion parameters (less thick halo around fingers!)
     OcclusionMode occlusionMode = OcclusionMode::Soft;
-    float depthBias = 0.02f;
+    float depthBias = 0.035f;   // 3.5 cm
+    float softness = 0.015f;    // 1.5 cm crisp edge
+    float haloTrim = 0.018f;    // morphological edge erosion
+
+    // Plank Walk high-altitude game state
+    bool plankGameActive = false;
+    bool isFalling = false;
+    float fallOffsetY = 0.0f;   // meters fallen downward (world rises upward by this)
+    float fallVelocity = 0.0f;  // m/s
+    float lastFrameSec = 0.0f;
+    std::vector<Skyscraper> city;
 
     ControllerState controllers[2];
     FloatingPanel panels[kTotalPanels];
     XrRenderer renderer;
+
+    void BuildCity() {
+        city.clear();
+        // Surround the rooftop canyon with dramatic skyscrapers below y = 0
+        const float ringDist[] = {18.0f, 34.0f, 56.0f, 82.0f};
+        int seed = 1337;
+        auto randf = [&]() {
+            seed = seed * 1103515245 + 12345;
+            return static_cast<float>((seed >> 16) & 0x7FFF) / 32767.0f;
+        };
+        for (int rIdx = 0; rIdx < 4; ++rIdx) {
+            float R = ringDist[rIdx];
+            int count = 8 + rIdx * 4;
+            for (int i = 0; i < count; ++i) {
+                float ang = (static_cast<float>(i) / count) * 6.2831853f + randf() * 0.28f;
+                float dist = R + randf() * 10.0f;
+                Skyscraper b;
+                b.x = std::sin(ang) * dist;
+                b.z = -std::cos(ang) * dist - 6.0f;
+                b.w = 8.0f + randf() * 12.0f;
+                b.d = 8.0f + randf() * 12.0f;
+                b.h = 55.0f + randf() * 95.0f;
+                b.r = 0.14f + randf() * 0.10f;
+                b.g = 0.17f + randf() * 0.10f;
+                b.b = 0.24f + randf() * 0.12f;
+                city.push_back(b);
+            }
+        }
+    }
+
+    void ResetPlankFall() {
+        isFalling = false;
+        fallOffsetY = 0.0f;
+        fallVelocity = 0.0f;
+        PushSettingsState();
+    }
 
     JNIEnv* GetJniEnv() {
         JNIEnv* env = nullptr;
@@ -167,10 +220,14 @@ public:
         if (!vm || !activityObj || !midUpdateSettingsState) return;
         JNIEnv* env = GetJniEnv();
         jstring jstatus = env->NewStringUTF(depthStatusText.c_str());
+        float alt = std::max(0.0f, kRooftopAltitude - fallOffsetY);
         env->CallVoidMethod(
             activityObj, midUpdateSettingsState,
             static_cast<jint>(occlusionMode),
             depthBias,
+            haloTrim,
+            plankGameActive ? JNI_TRUE : JNI_FALSE,
+            alt,
             jstatus,
             lastFrameHadDepth ? JNI_TRUE : JNI_FALSE);
         env->DeleteLocalRef(jstatus);
@@ -218,9 +275,7 @@ public:
         xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, exts.data());
 
         auto hasExt = [&](const char* name) {
-            for (const auto& e : exts) {
-                if (strcmp(e.extensionName, name) == 0) return true;
-            }
+            for (const auto& e : exts) if (strcmp(e.extensionName, name) == 0) return true;
             return false;
         };
 
@@ -246,9 +301,9 @@ public:
         XrInstanceCreateInfo createInfo{XR_TYPE_INSTANCE_CREATE_INFO};
         createInfo.next = &androidInfo;
         strcpy(createInfo.applicationInfo.applicationName, "QuestDepthPanels");
-        createInfo.applicationInfo.applicationVersion = 2;
+        createInfo.applicationInfo.applicationVersion = 4;
         strcpy(createInfo.applicationInfo.engineName, "OpenXR-Custom");
-        createInfo.applicationInfo.engineVersion = 2;
+        createInfo.applicationInfo.engineVersion = 4;
         createInfo.applicationInfo.apiVersion = XR_API_VERSION_1_0;
         createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExts.size());
         createInfo.enabledExtensionNames = enabledExts.data();
@@ -316,6 +371,7 @@ public:
             xrGetInstanceProcAddr(instance, "xrSetEnvironmentDepthHandRemovalMETA", reinterpret_cast<PFN_xrVoidFunction*>(&pfnSetHandRemoval));
         }
 
+        BuildCity();
         InitSwapchains();
         InitActions();
         return true;
@@ -346,55 +402,34 @@ public:
             sessionState != XR_SESSION_STATE_SYNCHRONIZED) {
             return;
         }
-        if (!pfnCreateDepthProvider || !pfnCreateDepthSwapchain || !pfnStartDepthProvider) {
-            depthStatusText = "NO_PFN";
-            return;
-        }
+        if (!pfnCreateDepthProvider || !pfnCreateDepthSwapchain || !pfnStartDepthProvider) return;
 
         if (depthProvider == XR_NULL_HANDLE) {
             XrEnvironmentDepthProviderCreateInfoMETA providerInfo{
                 XR_TYPE_ENVIRONMENT_DEPTH_PROVIDER_CREATE_INFO_META};
-            XrResult r = pfnCreateDepthProvider(session, &providerInfo, &depthProvider);
-            if (XR_FAILED(r)) {
-                depthStatusText = "ERR_PROV(" + std::to_string(static_cast<int>(r)) + ")";
-                LOGW("xrCreateEnvironmentDepthProviderMETA failed: %d", r);
-                return;
-            }
+            if (XR_FAILED(pfnCreateDepthProvider(session, &providerInfo, &depthProvider))) return;
         }
-
         if (pfnSetHandRemoval) {
             XrEnvironmentDepthHandRemovalSetInfoMETA handRemoval{
                 XR_TYPE_ENVIRONMENT_DEPTH_HAND_REMOVAL_SET_INFO_META};
             handRemoval.enabled = XR_FALSE;
             pfnSetHandRemoval(depthProvider, &handRemoval);
         }
-
         if (depthSwapchain == XR_NULL_HANDLE) {
             XrEnvironmentDepthSwapchainCreateInfoMETA scInfo{
                 XR_TYPE_ENVIRONMENT_DEPTH_SWAPCHAIN_CREATE_INFO_META};
-            XrResult r = pfnCreateDepthSwapchain(depthProvider, &scInfo, &depthSwapchain);
-            if (XR_FAILED(r)) {
-                depthStatusText = "ERR_SC(" + std::to_string(static_cast<int>(r)) + ")";
-                LOGW("xrCreateEnvironmentDepthSwapchainMETA failed: %d", r);
-                return;
-            }
+            if (XR_FAILED(pfnCreateDepthSwapchain(depthProvider, &scInfo, &depthSwapchain))) return;
             uint32_t imgCount = 0;
             pfnEnumDepthImages(depthSwapchain, 0, &imgCount, nullptr);
             depthImages.resize(imgCount, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
             pfnEnumDepthImages(depthSwapchain, imgCount, &imgCount,
                                reinterpret_cast<XrSwapchainImageBaseHeader*>(depthImages.data()));
         }
-
-        XrResult rStart = pfnStartDepthProvider(depthProvider);
-        if (XR_SUCCEEDED(rStart)) {
+        if (XR_SUCCEEDED(pfnStartDepthProvider(depthProvider))) {
             depthActive = true;
             depthStatusText = "ACTIVE";
-            LOGI("Depth API ACTIVE (%zu textures)", depthImages.size());
-        } else {
-            depthStatusText = "ERR_START(" + std::to_string(static_cast<int>(rStart)) + ")";
-            LOGW("xrStartEnvironmentDepthProviderMETA failed: %d", rStart);
+            PushSettingsState();
         }
-        PushSettingsState();
     }
 
     void InitSwapchains() {
@@ -419,7 +454,6 @@ public:
             scInfo.faceCount = 1;
             scInfo.arraySize = 1;
             scInfo.mipCount = 1;
-
             xrCreateSwapchain(session, &scInfo, &colorSwapchains[i]);
 
             uint32_t imgCount = 0;
@@ -462,7 +496,7 @@ public:
         triggerAction = createAction("trigger", "Trigger", XR_ACTION_TYPE_BOOLEAN_INPUT, true);
         gripAction = createAction("grip", "Grip", XR_ACTION_TYPE_BOOLEAN_INPUT, true);
         thumbstickAction = createAction("thumbstick", "Thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT, true);
-        buttonAAction = createAction("button_a", "New Panel", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
+        buttonAAction = createAction("button_a", "Action A", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
         buttonBAction = createAction("button_b", "Occlusion Mode", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
         buttonXAction = createAction("button_x", "Toggle Settings", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
         thumbClickAction = createAction("thumb_click", "Depth Bias", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
@@ -516,9 +550,9 @@ public:
         s.active = true;
         s.isSettings = true;
         s.externalTexId = renderer.CreateExternalTexture();
-        s.width = 0.72f;
-        s.height = 0.40f;
-        s.position = {0.0f, 0.94f, -1.05f};
+        s.width = 0.78f;
+        s.height = 0.50f;
+        s.position = {0.0f, 0.92f, -1.05f};
         s.orientation = QuatLookAtYUp({0.0f, 0.0f, 1.0f});
 
         JNIEnv* env = GetJniEnv();
@@ -529,10 +563,7 @@ public:
     int SpawnPanelInFront(const char* url, float yawOffsetDeg = 0.0f) {
         int slot = -1;
         for (int i = 0; i < kMaxWebPanels; ++i) {
-            if (!panels[i].active) {
-                slot = i;
-                break;
-            }
+            if (!panels[i].active) { slot = i; break; }
         }
         if (slot < 0) return -1;
 
@@ -546,7 +577,7 @@ public:
 
         float angle = yawOffsetDeg * (3.14159265f / 180.0f);
         float dist = 1.25f;
-        p.position = {std::sin(angle) * dist, 1.42f, -std::cos(angle) * dist};
+        p.position = {std::sin(angle) * dist, 1.46f, -std::cos(angle) * dist};
         p.orientation = QuatLookAtYUp({-p.position.x, 0.0f, -p.position.z});
 
         JNIEnv* env = GetJniEnv();
@@ -566,10 +597,29 @@ public:
             case 2: occlusionMode = OcclusionMode::Hard; break;
             case 3: occlusionMode = OcclusionMode::Off; break;
             case 4: occlusionMode = OcclusionMode::DebugView; break;
-            case 5: depthBias = std::max(0.0f, depthBias - 0.01f); break;
-            case 6: depthBias = std::min(0.20f, depthBias + 0.01f); break;
-            case 7: SpawnPanelInFront("https://m.youtube.com", -22.0f); break;
-            case 8: SpawnPanelInFront("https://www.google.com", 22.0f); break;
+            case 5: depthBias = std::max(0.0f, depthBias - 0.005f); break;
+            case 6: depthBias = std::min(0.15f, depthBias + 0.005f); break;
+            case 10: haloTrim = std::max(0.0f, haloTrim - 0.005f); break;
+            case 11: haloTrim = std::min(0.06f, haloTrim + 0.005f); break;
+            case 12:
+                plankGameActive = !plankGameActive;
+                ResetPlankFall();
+                if (plankGameActive) {
+                    // Position settings panel off to the left side of the rooftop ledge
+                    panels[kSettingsPanelIdx].position = {-0.88f, 1.15f, -0.75f};
+                    panels[kSettingsPanelIdx].orientation = QuatLookAtYUp({0.88f, 0.0f, 0.75f});
+                } else {
+                    panels[kSettingsPanelIdx].position = {0.0f, 0.92f, -1.05f};
+                    panels[kSettingsPanelIdx].orientation = QuatLookAtYUp({0.0f, 0.0f, 1.0f});
+                }
+                break;
+            case 13:
+                ResetPlankFall();
+                break;
+            case 7:
+                plankGameActive = false;
+                SpawnPanelInFront("https://m.youtube.com", -20.0f);
+                break;
             default: break;
         }
         PushSettingsState();
@@ -580,6 +630,7 @@ public:
         for (int i = 0; i < kTotalPanels; ++i) {
             const auto& p = panels[i];
             if (!p.active) continue;
+            if (plankGameActive && !p.isSettings) continue;
 
             XrQuaternionf invQ = QuatConjugate(p.orientation);
             Vec3 localOrigin = Rotate(invQ, origin - p.position);
@@ -603,7 +654,6 @@ public:
                 best.uvY = 1.0f - (hitLocal.y + halfH) / p.height;
                 continue;
             }
-
             float barMinY = halfH + 0.01f;
             float barMaxY = barMinY + kGrabBarHeight;
             if (hitLocal.x >= -halfW * 0.8f && hitLocal.x <= halfW * 0.8f &&
@@ -615,6 +665,88 @@ public:
             }
         }
         return best;
+    }
+
+    void UpdatePlankPhysics(XrTime predictedDisplayTime) {
+        if (!plankGameActive) return;
+
+        float nowSec = static_cast<float>(predictedDisplayTime) * 1e-9f;
+        float dt = (lastFrameSec > 0.0f) ? std::clamp(nowSec - lastFrameSec, 0.0f, 0.05f) : 0.016f;
+        lastFrameSec = nowSec;
+
+        XrSpaceLocation headLoc{XR_TYPE_SPACE_LOCATION};
+        xrLocateSpace(headSpace, appSpace, predictedDisplayTime, &headLoc);
+        if (!(headLoc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) return;
+
+        float hx = headLoc.pose.position.x;
+        float hz = headLoc.pose.position.z;
+
+        // Safe zones: rooftop ledge (z >= -0.05 && |x| <= 1.55 && z <= 1.5) OR wooden plank
+        bool onLedge = (hz >= -0.05f && hz <= 1.5f && std::fabs(hx) <= 1.55f);
+        bool onPlank = (hz >= -kPlankLength && hz <= 0.05f && std::fabs(hx) <= (kPlankWidth * 0.5f + 0.08f));
+
+        if (!isFalling && !onLedge && !onPlank) {
+            isFalling = true;
+            fallVelocity = 0.0f;
+        }
+
+        if (isFalling) {
+            fallVelocity += 9.81f * dt;
+            fallOffsetY += fallVelocity * dt;
+            if (fallOffsetY >= kRooftopAltitude) {
+                fallOffsetY = kRooftopAltitude;
+                fallVelocity = 0.0f;
+            }
+        }
+    }
+
+    void RenderPlankScene(const Mat4& vp, const DepthRenderParams& baseDepth) {
+        // BODY-ONLY OCCLUSION: hands, arms, legs, feet inside 2.15 m from head cut cleanly through the world
+        DepthRenderParams bodyDepth = baseDepth;
+        bodyDepth.maxBodyDist = 2.15f;
+
+        float yShift = fallOffsetY; // World rushes UP when player falls down!
+
+        // Sky / twilight void box surrounding player (no occlusion on far sky)
+        float skyCol[4] = {0.10f, 0.16f, 0.28f, 1.0f};
+        DepthRenderParams noDepth{};
+        renderer.DrawWorldBox(vp, {0.0f, -15.0f + yShift, -12.0f}, {220.0f, 220.0f, 220.0f}, skyCol, 3, noDepth);
+
+        // Rooftop concrete ledge behind the player (body occlusion ON so feet/legs appear over it!)
+        float concCol[4] = {0.36f, 0.38f, 0.42f, 1.0f};
+        renderer.DrawWorldBox(vp, {0.0f, -0.35f + yShift, 0.85f}, {3.2f, 0.70f, 1.70f}, concCol, 2, bodyDepth);
+
+        // Steel I-beam mount under plank
+        float steelCol[4] = {0.18f, 0.20f, 0.24f, 1.0f};
+        renderer.DrawWorldBox(vp, {0.0f, -0.10f + yShift, -0.35f}, {kPlankWidth * 1.15f, 0.12f, 0.70f}, steelCol, 0, bodyDepth);
+
+        // The wooden plank extending out over the 120m drop (top surface right at y = 0.0 real floor!)
+        float woodCol[4] = {0.48f, 0.30f, 0.16f, 1.0f};
+        renderer.DrawWorldBox(vp, {0.0f, -0.025f + yShift, -kPlankLength * 0.5f},
+                              {kPlankWidth, 0.05f, kPlankLength}, woodCol, 1, bodyDepth);
+
+        // Subtle warning safety strips along the plank edges
+        float warnCol[4] = {0.95f, 0.62f, 0.12f, 0.95f};
+        renderer.DrawWorldBox(vp, {-kPlankWidth * 0.48f, 0.002f + yShift, -kPlankLength * 0.5f},
+                              {0.015f, 0.005f, kPlankLength}, warnCol, 1, bodyDepth);
+        renderer.DrawWorldBox(vp, { kPlankWidth * 0.48f, 0.002f + yShift, -kPlankLength * 0.5f},
+                              {0.015f, 0.005f, kPlankLength}, warnCol, 1, bodyDepth);
+
+        // Tower wall going straight down 120 m beneath the ledge
+        float towerCol[4] = {0.18f, 0.21f, 0.27f, 1.0f};
+        renderer.DrawWorldBox(vp, {0.0f, -60.5f + yShift, 3.0f}, {8.5f, 120.0f, 6.0f}, towerCol, 0, bodyDepth);
+
+        // Procedural skyscraper canyon below & around the plank (also body-occluded so hands/legs stand out in front!)
+        for (const auto& b : city) {
+            float col[4] = {b.r, b.g, b.b, 1.0f};
+            float cy = -kRooftopAltitude + b.h * 0.5f + yShift;
+            renderer.DrawWorldBox(vp, {b.x, cy, b.z}, {b.w, b.h, b.d}, col, 0, bodyDepth);
+        }
+
+        // Distant street floor plane far below at -120 m
+        float groundCol[4] = {0.07f, 0.09f, 0.13f, 1.0f};
+        renderer.DrawWorldBox(vp, {0.0f, -kRooftopAltitude - 0.5f + yShift, -12.0f},
+                              {220.0f, 1.0f, 220.0f}, groundCol, 0, noDepth);
     }
 
     void ProcessInput(XrTime predictedDisplayTime) {
@@ -638,7 +770,10 @@ public:
         };
 
         bool btnA = getBtn(buttonAAction);
-        if (btnA && !prevButtonA) SpawnPanelInFront("https://www.google.com", 20.0f);
+        if (btnA && !prevButtonA) {
+            if (plankGameActive) ResetPlankFall();
+            else SpawnPanelInFront("https://www.google.com", 20.0f);
+        }
         prevButtonA = btnA;
 
         bool btnB = getBtn(buttonBAction);
@@ -657,8 +792,8 @@ public:
 
         bool tc = getBtn(thumbClickAction);
         if (tc && !prevThumbClickL) {
-            depthBias += 0.02f;
-            if (depthBias > 0.14f) depthBias = 0.0f;
+            depthBias += 0.015f;
+            if (depthBias > 0.12f) depthBias = 0.01f;
             PushSettingsState();
         }
         prevThumbClickL = tc;
@@ -704,7 +839,7 @@ public:
                 } else {
                     c.grabDistance = std::clamp(c.grabDistance + c.thumbstick.y * 0.025f, 0.35f, 4.5f);
                     p.width = std::clamp(p.width + c.thumbstick.x * 0.015f, 0.35f, 2.8f);
-                    p.height = p.width * (p.isSettings ? (540.0f / 960.0f) : (9.0f / 16.0f));
+                    p.height = p.width * (p.isSettings ? (660.0f / 1024.0f) : (9.0f / 16.0f));
                     p.position = origin + dir * c.grabDistance + c.grabOffset;
                     p.orientation = QuatLookAtYUp(origin - p.position);
                     p.hoveredBar = true;
@@ -782,16 +917,18 @@ public:
         xrBeginFrame(session, &beginInfo);
 
         ApplyPendingSettingsAction();
+        UpdatePlankPhysics(frameState.predictedDisplayTime);
 
-        // Keep retrying Depth API startup cleanly until permission is granted & session is active
         if (!depthActive && ++depthRetryCounter >= 45) {
             depthRetryCounter = 0;
             TryStartDepthProvider();
         }
 
         JNIEnv* env = GetJniEnv();
-        for (int i = 0; i < kMaxWebPanels; ++i) {
-            if (panels[i].active) env->CallVoidMethod(activityObj, midUpdatePanelTex, i);
+        if (!plankGameActive) {
+            for (int i = 0; i < kMaxWebPanels; ++i) {
+                if (panels[i].active) env->CallVoidMethod(activityObj, midUpdatePanelTex, i);
+            }
         }
         if (panels[kSettingsPanelIdx].active) {
             env->CallVoidMethod(activityObj, midUpdateSettingsTex);
@@ -826,7 +963,7 @@ public:
                 }
             }
 
-            if (hasDepthFrame != lastFrameHadDepth || ++statusRefreshCounter >= 60) {
+            if (hasDepthFrame != lastFrameHadDepth || isFalling || ++statusRefreshCounter >= 45) {
                 lastFrameHadDepth = hasDepthFrame;
                 statusRefreshCounter = 0;
                 PushSettingsState();
@@ -868,13 +1005,15 @@ public:
                 glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
                 Mat4 view = Mat4::InverseRigid(views[i].pose);
-                Mat4 proj = Mat4::ProjectionFromFov(views[i].fov, 0.05f, 20.0f);
+                Mat4 proj = Mat4::ProjectionFromFov(views[i].fov, 0.05f, 260.0f);
                 Mat4 vp = Mat4::Mul(proj, view);
 
                 DepthRenderParams depthParams;
                 depthParams.enabled = hasDepthFrame;
                 depthParams.mode = occlusionMode;
                 depthParams.depthBias = depthBias;
+                depthParams.softness = softness;
+                depthParams.haloTrim = haloTrim;
                 depthParams.eyeIndex = static_cast<int>(i);
                 if (hasDepthFrame) {
                     depthParams.textureArrayId = depthImages[depthImg.swapchainIndex].image;
@@ -887,10 +1026,14 @@ public:
                     depthParams.reprojectionMatrix = Mat4::Mul(dProj, dView);
                 }
 
-                // Draw all panels (WebView panels use full occlusion; Settings panel stays readable without occlusion)
+                if (plankGameActive) {
+                    RenderPlankScene(vp, depthParams);
+                }
+
                 for (int pIdx = 0; pIdx < kTotalPanels; ++pIdx) {
                     const auto& p = panels[pIdx];
                     if (!p.active) continue;
+                    if (plankGameActive && !p.isSettings) continue;
 
                     DepthRenderParams pDepth = p.isSettings ? DepthRenderParams{} : depthParams;
                     Mat4 rot = Mat4::FromQuat(p.orientation);
@@ -915,7 +1058,7 @@ public:
                     RayHit hit = IntersectPanels(start, dir);
                     float rayLen = (hit.panelIdx >= 0) ? hit.distance : 2.5f;
                     Vec3 end = start + dir * rayLen;
-                    float rayColor[4] = {0.42f, 0.72f, 1.0f, (hit.panelIdx >= 0) ? 0.95f : 0.45f};
+                    float rayColor[4] = {0.42f, 0.72f, 1.0f, (hit.panelIdx >= 0) ? 0.95f : 0.40f};
                     renderer.DrawLine(vp, start, end, rayColor, DepthRenderParams{});
                     if (hit.panelIdx >= 0) {
                         float dotColor[4] = {1.0f, 1.0f, 1.0f, 0.95f};
@@ -999,7 +1142,7 @@ Java_com_questdepth_panels_MainActivity_nativeInit(JNIEnv* env, jobject thiz) {
     gApp.midSendTouch = env->GetMethodID(cls, "sendTouchToPanel", "(IIFF)V");
     gApp.midCreateSettings = env->GetMethodID(cls, "createSettingsPanel", "(I)V");
     gApp.midUpdateSettingsTex = env->GetMethodID(cls, "updateSettingsTexture", "()V");
-    gApp.midUpdateSettingsState = env->GetMethodID(cls, "updateSettingsState", "(IFLjava/lang/String;Z)V");
+    gApp.midUpdateSettingsState = env->GetMethodID(cls, "updateSettingsState", "(IFFZFLjava/lang/String;Z)V");
     gApp.midSettingsClick = env->GetMethodID(cls, "handleSettingsClick", "(FF)V");
 
     if (!gApp.running.exchange(true)) {
@@ -1012,7 +1155,7 @@ Java_com_questdepth_panels_MainActivity_nativeOnScenePermissionResult(
     JNIEnv*, jobject, jboolean granted) {
     gApp.scenePermissionGranted.store(granted == JNI_TRUE);
     if (granted == JNI_TRUE) {
-        gApp.depthRetryCounter = 60; // Trigger immediate retry on next frame
+        gApp.depthRetryCounter = 60;
     }
 }
 
