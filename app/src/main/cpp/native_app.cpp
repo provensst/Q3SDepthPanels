@@ -156,9 +156,9 @@ public:
 
     // Sharper default occlusion parameters (less thick halo around fingers!)
     OcclusionMode occlusionMode = OcclusionMode::Soft;
-    float depthBias = 0.035f;   // 3.5 cm
-    float softness = 0.015f;    // 1.5 cm crisp edge
-    float haloTrim = 0.018f;    // morphological edge erosion
+    float depthBias = 0.030f;   // 3.0 cm
+    float softness = 0.022f;    // 2.2 cm smooth anti-aliased edge
+    float haloTrim = 0.012f;    // gentle halo trim
 
     // Plank Walk high-altitude game state
     bool plankGameActive = false;
@@ -707,10 +707,9 @@ public:
 
         float yShift = fallOffsetY; // World rushes UP when player falls down!
 
-        // Sky / twilight void box surrounding player (no occlusion on far sky)
+        // Sky dome uses bodyDepth with writeDepth=false so your real hands/legs punch straight through to Passthrough!
         float skyCol[4] = {0.10f, 0.16f, 0.28f, 1.0f};
-        DepthRenderParams noDepth{};
-        renderer.DrawWorldBox(vp, {0.0f, -15.0f + yShift, -12.0f}, {220.0f, 220.0f, 220.0f}, skyCol, 3, noDepth);
+        renderer.DrawWorldBox(vp, {0.0f, -15.0f + yShift, -12.0f}, {220.0f, 220.0f, 220.0f}, skyCol, 3, bodyDepth, false);
 
         // Rooftop concrete ledge behind the player (body occlusion ON so feet/legs appear over it!)
         float concCol[4] = {0.36f, 0.38f, 0.42f, 1.0f};
@@ -743,10 +742,10 @@ public:
             renderer.DrawWorldBox(vp, {b.x, cy, b.z}, {b.w, b.h, b.d}, col, 0, bodyDepth);
         }
 
-        // Distant street floor plane far below at -120 m
+        // Distant street floor also uses bodyDepth so your real body shows cleanly everywhere
         float groundCol[4] = {0.07f, 0.09f, 0.13f, 1.0f};
         renderer.DrawWorldBox(vp, {0.0f, -kRooftopAltitude - 0.5f + yShift, -12.0f},
-                              {220.0f, 1.0f, 220.0f}, groundCol, 0, noDepth);
+                              {220.0f, 1.0f, 220.0f}, groundCol, 0, bodyDepth, true);
     }
 
     void ProcessInput(XrTime predictedDisplayTime) {

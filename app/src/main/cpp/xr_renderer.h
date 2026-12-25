@@ -16,10 +16,10 @@ struct DepthRenderParams {
     GLuint textureArrayId = 0;
     int eyeIndex = 0;
     OcclusionMode mode = OcclusionMode::Soft;
-    float depthBias = 0.035f;   // meters
-    float softness = 0.015f;    // meters (crisp edge)
-    float haloTrim = 0.018f;    // erosion bias to shave thick background outline behind fingers
-    float maxBodyDist = 0.0f;   // > 0 => body-only occlusion (ignore real world farther than this)
+    float depthBias = 0.030f;   // meters (3.0 cm)
+    float softness = 0.022f;    // meters (smooth anti-aliased edge)
+    float haloTrim = 0.012f;    // meters (shaves outer halo gently)
+    float maxBodyDist = 0.0f;   // > 0 => body-only occlusion (Plank game)
     float nearZ = 0.1f;
     float farZ = 100.0f;
     bool isInfiniteFar = false;
@@ -41,14 +41,14 @@ public:
         bool hovered,
         const DepthRenderParams& depth);
 
-    // 3D world geometry shader with sharp body-only Depth API occlusion (for Plank Walk game)
     void DrawWorldBox(
         const Mat4& viewProj,
         const Vec3& center,
         const Vec3& size,
         const float color[4],
-        int materialType, // 0=solid/building, 1=wood plank, 2=concrete ledge, 3=sky/void
-        const DepthRenderParams& depth);
+        int materialType, // 0=building, 1=wood plank, 2=concrete ledge, 3=sky dome
+        const DepthRenderParams& depth,
+        bool writeDepth = true);
 
     void DrawLine(
         const Mat4& viewProj,
@@ -80,7 +80,6 @@ private:
     GLuint lineVao_ = 0;
     GLuint lineVbo_ = 0;
 
-    // Panel uniforms
     GLint uPanelVP_ = -1;
     GLint uPanelModel_ = -1;
     GLint uPanelTex_ = -1;
@@ -98,7 +97,6 @@ private:
     GLint uPanelFarZ_ = -1;
     GLint uPanelIsInf_ = -1;
 
-    // World uniforms (Plank game)
     GLint uWorldVP_ = -1;
     GLint uWorldModel_ = -1;
     GLint uWorldColor_ = -1;
@@ -116,7 +114,6 @@ private:
     GLint uWorldFarZ_ = -1;
     GLint uWorldIsInf_ = -1;
 
-    // Solid uniforms
     GLint uSolidVP_ = -1;
     GLint uSolidModel_ = -1;
     GLint uSolidColor_ = -1;

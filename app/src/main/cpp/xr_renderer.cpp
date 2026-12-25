@@ -9,7 +9,8 @@
 
 namespace {
 
-// Common edge-aware bilateral + halo-erosion GLSL helper shared by panels & Plank game world
+// Smooth cubic-interpolated depth sampling + visibility-space Gaussian anti-aliasing.
+// Eliminates blocky/pixelated stair-stepping on fingers, arms, and legs!
 const char* kDepthHelperGLSL = R"(
 float linearizeDepth(float dTex, float nearZ, float farZ, int isInf) {
     float d = clamp(dTex, 0.0, 0.99999);
@@ -20,8 +21,8 @@ float linearizeDepth(float dTex, float nearZ, float farZ, int isInf) {
     return (nearZ * farZ) / max(denom, 0.00001);
 }
 
-// Edge-aware bilinear depth sampling that avoids smearing background depth across finger edges
-float sampleEdgeAwareEnvMeters(
+// Smooth Catmull-like / smoothstep bilinear depth sampling (never snaps to raw texels!)
+float sampleSmoothEnvMeters(
     sampler2DArray depthTex,
     vec2 uv,
     int eye,
@@ -32,7 +33,9 @@ float sampleEdgeAwareEnvMeters(
     vec2 texSize = vec2(max(textureSize(depthTex, 0).xy, ivec2(1)));
     vec2 fCoord = uv * texSize - 0.5;
     vec2 base = floor(fCoord);
-    vec2 frac = fCoord - base;
+    vec2 f = fCoord - base;
+    // Smooth hermite curve removes blocky texel grid lines on fingers & body contours
+    vec2 sf = f * f * (3.0 - 2.0 * f);
 
     vec2 uv00 = clamp((base + vec2(0.5, 0.5)) / texSize, 0.0, 1.0);
     vec2 uv10 = clamp((base + vec2(1.5, 0.5)) / texSize, 0.0, 1.0);
@@ -44,26 +47,34 @@ float sampleEdgeAwareEnvMeters(
     float d01 = linearizeDepth(texture(depthTex, vec3(uv01, float(eye))).r, nearZ, farZ, isInf);
     float d11 = linearizeDepth(texture(depthTex, vec3(uv11, float(eye))).r, nearZ, farZ, isInf);
 
-    // Choose center reference from the nearest bilinear tap for sharp silhouette preservation
-    float dMin = min(min(d00, d10), min(d01, d11));
-    float dMax = max(max(d00, d10), max(d01, d11));
-
-    // If the texels straddle a strong depth jump (finger vs wall), snap sharply without blending wall into finger
-    if (dMax - dMin > 0.14) {
-        float bil = mix(mix(d00, d10, frac.x), mix(d01, d11, frac.x), frac.y);
-        float w00 = (1.0 - frac.x) * (1.0 - frac.y) * step(d00 - dMin, 0.12);
-        float w10 = frac.x * (1.0 - frac.y) * step(d10 - dMin, 0.12);
-        float w01 = (1.0 - frac.x) * frac.y * step(d01 - dMin, 0.12);
-        float w11 = frac.x * frac.y * step(d11 - dMin, 0.12);
-        float sumW = w00 + w10 + w01 + w11;
-        return (sumW > 0.001) ? ((d00 * w00 + d10 * w10 + d01 * w01 + d11 * w11) / sumW) : bil;
-    }
-
-    return mix(mix(d00, d10, frac.x), mix(d01, d11, frac.x), frac.y);
+    return mix(mix(d00, d10, sf.x), mix(d01, d11, sf.x), sf.y);
 }
 
-// Halo erosion: trims the puffy outer dilation around fingers in the Quest 3S depth map
-// By taking a conservative "farthest neighbor" estimate around the pixel, the false halo melts away!
+// Single-tap visibility evaluation for smooth 3x3 contour anti-aliasing
+float evalPointVisibility(
+    float vMeters,
+    float eMeters,
+    int occMode,
+    float biasMeters,
+    float softMeters,
+    float haloTrimMeters,
+    float maxBodyDist) {
+
+    // Ignore near-lens noise (< 0.16 m)
+    if (eMeters < 0.16) return 1.0;
+
+    // Body-only occlusion (Plank game): only real objects within maxBodyDist punch through to Passthrough
+    if (maxBodyDist > 0.0 && eMeters > maxBodyDist) {
+        return 1.0;
+    }
+
+    float diff = vMeters - (eMeters + haloTrimMeters * 0.5);
+    if (occMode == 1) {
+        return (diff > biasMeters) ? 0.0 : 1.0;
+    }
+    return 1.0 - smoothstep(biasMeters, biasMeters + max(softMeters, 0.008), diff);
+}
+
 float computeSharpVisibility(
     sampler2DArray depthTex,
     mat4 reproj,
@@ -91,46 +102,36 @@ float computeSharpVisibility(
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 1.0;
 
     float vMeters = linearizeDepth(ndc.z * 0.5 + 0.5, nearZ, farZ, isInf);
-    float eCenter = sampleEdgeAwareEnvMeters(depthTex, uv, eye, nearZ, farZ, isInf);
+    float eCenter = sampleSmoothEnvMeters(depthTex, uv, eye, nearZ, farZ, isInf);
     outVM = vMeters;
     outEM = eCenter;
 
-    // Body-only filter (used in Plank game): ignore room walls/tables beyond maxBodyDist
-    if (maxBodyDist > 0.0 && eCenter > maxBodyDist) {
-        return 1.0;
-    }
-
-    // Ignore noisy near-lens artifacts (< 0.18 m)
-    if (eCenter < 0.18) {
-        return 1.0;
-    }
-
-    // Erosion check: sample 8 tight neighbors around the finger silhouette.
-    // A real solid finger pixel has neighbors ALSO close to the finger depth.
-    // A puffy halo pixel has at least one neighbor at background depth => trim it back!
-    vec2 texel = vec2(1.0) / vec2(max(textureSize(depthTex, 0).xy, ivec2(1)));
-    float erodeRadius = (haloTrimMeters > 0.001) ? 1.0 : 0.0;
-    float eEroded = eCenter;
-    if (erodeRadius > 0.0) {
-        float n1 = sampleEdgeAwareEnvMeters(depthTex, uv + vec2( texel.x,  0.0), eye, nearZ, farZ, isInf);
-        float n2 = sampleEdgeAwareEnvMeters(depthTex, uv + vec2(-texel.x,  0.0), eye, nearZ, farZ, isInf);
-        float n3 = sampleEdgeAwareEnvMeters(depthTex, uv + vec2( 0.0,  texel.y), eye, nearZ, farZ, isInf);
-        float n4 = sampleEdgeAwareEnvMeters(depthTex, uv + vec2( 0.0, -texel.y), eye, nearZ, farZ, isInf);
-
-        float farN = max(max(n1, n2), max(n3, n4));
-        // Blend toward the farthest neighbor only across a real edge jump to shave the thick outline
-        float edgeMask = smoothstep(0.06, 0.22, farN - eCenter);
-        eEroded = mix(eCenter, farN, edgeMask * clamp(haloTrimMeters * 22.0, 0.0, 0.85));
-    }
-
-    float diff = vMeters - (eEroded + haloTrimMeters * 0.4);
-
     if (occMode == 1) {
-        return (diff > biasMeters) ? 0.0 : 1.0;
+        return evalPointVisibility(vMeters, eCenter, 1, biasMeters, softMeters, haloTrimMeters, maxBodyDist);
     }
 
-    // Crisp soft edge (default 1.5 cm instead of 4 cm)
-    return 1.0 - smoothstep(biasMeters, biasMeters + max(softMeters, 0.003), diff);
+    // 3x3 Gaussian anti-aliasing directly in VISIBILITY space => silky smooth rounded contours!
+    vec2 texel = vec2(0.85) / vec2(max(textureSize(depthTex, 0).xy, ivec2(1)));
+    float visSum = 0.0;
+    float wSum = 0.0;
+
+    // Subtle 3x3 tent kernel weights: center=4, cardinal=2, diagonal=1
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float wx = (dx == 0) ? 2.0 : 1.0;
+            float wy = (dy == 0) ? 2.0 : 1.0;
+            float w = wx * wy;
+            vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * texel, 0.0, 1.0);
+            float eS = sampleSmoothEnvMeters(depthTex, sUv, eye, nearZ, farZ, isInf);
+            float vS = evalPointVisibility(vMeters, eS, 2, biasMeters, softMeters, haloTrimMeters, maxBodyDist);
+            visSum += vS * w;
+            wSum += w;
+        }
+    }
+
+    float smoothVis = visSum / wSum;
+    // Gentle S-curve re-contrast so contours stay crisp & solid instead of foggy/blurry!
+    return smoothstep(0.18, 0.82, smoothVis);
 }
 )";
 
@@ -285,6 +286,7 @@ void main() {
             uNearZ, uFarZ, uIsInf, vM, eM);
     }
 
+    // Discarding completely clears the pixel to alpha=0 so REAL Passthrough body shines through!
     if (vis <= 0.01) discard;
 
     vec3 lightDir = normalize(vec3(0.4, 0.9, 0.35));
@@ -292,21 +294,18 @@ void main() {
     vec3 col = uColor.rgb;
 
     if (uMatType == 1) {
-        // Realistic wooden plank grain + side edges
         float grain = sin(vWorldPos.z * 38.0 + sin(vWorldPos.x * 16.0) * 1.4) * 0.5 + 0.5;
         float fine = sin(vWorldPos.x * 140.0) * 0.5 + 0.5;
-        vec3 woodA = vec3(0.48, 0.30, 0.16);
+        vec3 woodA = vec3(0.50, 0.31, 0.16);
         vec3 woodB = vec3(0.32, 0.19, 0.09);
         col = mix(woodA, woodB, grain * 0.65 + fine * 0.25);
         col *= (0.55 + 0.55 * diff);
     } else if (uMatType == 2) {
-        // Rooftop concrete tiles
         float tile = abs(sin(vWorldPos.x * 12.0)) * abs(sin(vWorldPos.z * 12.0));
         float speck = hash21(floor(vWorldPos.xz * 25.0)) * 0.08;
-        col = vec3(0.34, 0.36, 0.40) + vec3(speck) - vec3(0.05 * step(tile, 0.08));
-        col *= (0.5 + 0.55 * diff);
+        col = vec3(0.36, 0.38, 0.42) + vec3(speck) - vec3(0.05 * step(tile, 0.08));
+        col *= (0.55 + 0.50 * diff);
     } else if (uMatType == 0) {
-        // Skyscraper with lit apartment/office windows
         col *= (0.45 + 0.55 * diff);
         if (abs(vNormal.y) < 0.5) {
             vec2 winUv = vec2(vWorldPos.x + vWorldPos.z, vWorldPos.y);
@@ -317,11 +316,9 @@ void main() {
             vec3 winCol = mix(vec3(0.08, 0.12, 0.19), vec3(0.98, 0.84, 0.58), lit);
             col = mix(col, winCol, frame * 0.88);
         }
-        // Atmospheric height fog far below the plank
         float fog = clamp((-vWorldPos.y) / 135.0, 0.0, 0.85);
         col = mix(col, vec3(0.11, 0.17, 0.28), fog);
     } else if (uMatType == 3) {
-        // Twilight / golden-blue sky void gradient
         float h = clamp((vWorldPos.y + 120.0) / 240.0, 0.0, 1.0);
         col = mix(vec3(0.07, 0.12, 0.22), vec3(0.24, 0.42, 0.68), pow(h, 0.75));
         float horizon = exp(-abs(vWorldPos.y - 8.0) * 0.025);
@@ -468,24 +465,17 @@ bool XrRenderer::Init() {
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
 
-    // Unit cube with normals (36 vertices)
     const float cubeVerts[] = {
-        // Front (+Z)
         -0.5f,-0.5f, 0.5f,  0, 0, 1,   0.5f,-0.5f, 0.5f,  0, 0, 1,   0.5f, 0.5f, 0.5f,  0, 0, 1,
         -0.5f,-0.5f, 0.5f,  0, 0, 1,   0.5f, 0.5f, 0.5f,  0, 0, 1,  -0.5f, 0.5f, 0.5f,  0, 0, 1,
-        // Back (-Z)
          0.5f,-0.5f,-0.5f,  0, 0,-1,  -0.5f,-0.5f,-0.5f,  0, 0,-1,  -0.5f, 0.5f,-0.5f,  0, 0,-1,
          0.5f,-0.5f,-0.5f,  0, 0,-1,  -0.5f, 0.5f,-0.5f,  0, 0,-1,   0.5f, 0.5f,-0.5f,  0, 0,-1,
-        // Right (+X)
          0.5f,-0.5f, 0.5f,  1, 0, 0,   0.5f,-0.5f,-0.5f,  1, 0, 0,   0.5f, 0.5f,-0.5f,  1, 0, 0,
          0.5f,-0.5f, 0.5f,  1, 0, 0,   0.5f, 0.5f,-0.5f,  1, 0, 0,   0.5f, 0.5f, 0.5f,  1, 0, 0,
-        // Left (-X)
         -0.5f,-0.5f,-0.5f, -1, 0, 0,  -0.5f,-0.5f, 0.5f, -1, 0, 0,  -0.5f, 0.5f, 0.5f, -1, 0, 0,
         -0.5f,-0.5f,-0.5f, -1, 0, 0,  -0.5f, 0.5f, 0.5f, -1, 0, 0,  -0.5f, 0.5f,-0.5f, -1, 0, 0,
-        // Top (+Y)
         -0.5f, 0.5f, 0.5f,  0, 1, 0,   0.5f, 0.5f, 0.5f,  0, 1, 0,   0.5f, 0.5f,-0.5f,  0, 1, 0,
         -0.5f, 0.5f, 0.5f,  0, 1, 0,   0.5f, 0.5f,-0.5f,  0, 1, 0,  -0.5f, 0.5f,-0.5f,  0, 1, 0,
-        // Bottom (-Y)
         -0.5f,-0.5f,-0.5f,  0,-1, 0,   0.5f,-0.5f,-0.5f,  0,-1, 0,   0.5f,-0.5f, 0.5f,  0,-1, 0,
         -0.5f,-0.5f,-0.5f,  0,-1, 0,   0.5f,-0.5f, 0.5f,  0,-1, 0,  -0.5f,-0.5f, 0.5f,  0,-1, 0
     };
@@ -594,7 +584,8 @@ void XrRenderer::DrawWorldBox(
     const Vec3& size,
     const float color[4],
     int materialType,
-    const DepthRenderParams& depth) {
+    const DepthRenderParams& depth,
+    bool writeDepth) {
 
     Mat4 model = Mat4::Mul(Mat4::Translation(center), Mat4::Scale(size));
     glUseProgram(worldProgram_);
@@ -620,9 +611,11 @@ void XrRenderer::DrawWorldBox(
         glUniform1i(uWorldDepthTex_, 1);
     }
 
+    glDepthMask(writeDepth ? GL_TRUE : GL_FALSE);
     glBindVertexArray(cubeVao_);
     glDrawArrays(GL_TRIANGLES, 0, 36);
     glBindVertexArray(0);
+    glDepthMask(GL_TRUE);
 }
 
 void XrRenderer::DrawLine(
